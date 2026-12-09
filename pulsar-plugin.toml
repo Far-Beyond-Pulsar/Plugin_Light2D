@@ -1,0 +1,12 @@
+# The `pulsar.light2d` plugin's descriptor: 2D lights and occluders and the
+# radiance cascades pass that lights a 2D world (the Canvas slot).
+id = "pulsar.light2d"
+name = "Lighting 2D"
+description = "2D lights and shadow-casting occluders for sprite worlds: global illumination by radiance cascades"
+enabled_by_default = true
+provides = [
+    { id = "pulsar.light2d.classes", kind = "class", members = ["Light2DComponent", "Occluder2DComponent"], version = 1 },
+    { id = "pulsar.light2d.rows", kind = "buffer", members = ["light2d_emitters", "occluder2d_shapes"] },
+]
+requires = []
+root = "light2d_plugin"

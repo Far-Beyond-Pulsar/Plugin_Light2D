@@ -1,0 +1,27 @@
+# Plugin_Light2D
+
+2D lights and shadow-casting occluders for sprite worlds: their components, rows and the radiance cascades renderer feature.
+
+`pulsar.light2d` ("Lighting 2D") is a plugin of
+[Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), the engine and editor that renders with
+[Helio](https://github.com/Far-Beyond-Pulsar/Helio). Pulsar-Native vendors this repository as a git submodule
+at `plugins/vendor/light2d`; it builds only inside a Pulsar-Native checkout.
+
+## What it owns
+
+| Crate | Path | What |
+|---|---|---|
+| `light2d_plugin` | `./` (`src/`) | The plugin's root crate: `Light2DComponent` and `Occluder2DComponent` (`components.rs`), their rows and the join that places them at their owners (`rows.rs`, `rows_*.wgsl`), and the `light2d_world` render graph node (`feature.rs`); `build` in `lib.rs` registers them |
+| `helio-pass-radiance-cascades-2d` | `feature/radiance-cascades-2d/` | Helio 2D passes: radiance cascades global illumination (jump-flood distance field, probe cascades, multiply composite) |
+
+- The node runs in the frame's Canvas slot after the sprites plugin's 2D world and only in the 2D pipeline. It is a member of a frame only while a light exists, so a level with no light stays unlit.
+- **Requires**: nothing. It meets the sprites plugin only in the Canvas slot order.
+- Not yet built: per-level ambient and exposure, a quality setting for the light texture, editor registrations. See `.agents/2D_PLAN.md` in Pulsar-Native.
+
+## Building and testing
+
+From a Pulsar-Native checkout: `cargo check -p light2d_plugin -p helio-pass-radiance-cascades-2d --tests`.
+
+## License
+
+[MPL-2.0](LICENSE).

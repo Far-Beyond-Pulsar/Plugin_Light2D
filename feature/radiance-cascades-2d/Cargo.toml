@@ -1,0 +1,17 @@
+[package]
+name = "helio-pass-radiance-cascades-2d"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+
+[dependencies]
+helio-core = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+pulsar_scenedb = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+glam = { workspace = true }
+pollster = "0.4"
+naga = { version = "30", features = ["wgsl-in"] }

@@ -1,0 +1,270 @@
+//! The 2D lighting classes and their source rows.
+//!
+//! Each component mirrors to one 32-byte source row in its own buffer; the
+//! join (`crate::rows`) places the row at the owner and the radiance cascades
+//! read the placed rows as their emitters and occluder shapes. A disabled
+//! component's row is zero, which the join skips.
+
+use engine_class_derive::{engine_class, world_component};
+use pulsar_reflection::Reflectable;
+use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore};
+use pulsar_scenedb_derive::SceneStore;
+use serde::{Deserialize, Serialize};
+
+pub const LIGHT_2D_CLASS_NAME: &str = "Light2DComponent";
+pub const OCCLUDER_2D_CLASS_NAME: &str = "Occluder2DComponent";
+
+/// Where the lights' source rows live.
+pub const LIGHT_SOURCES_BUFFER: &str = "light2d_sources";
+/// Where the occluders' source rows live.
+pub const OCCLUDER_SOURCES_BUFFER: &str = "occluder2d_sources";
+
+/// A point light of a 2D world: it lights the sprites around its object and
+/// bounces off nothing but the occluders it meets.
+#[engine_class(category = "Lighting 2D", clone, debug, serialize, deserialize)]
+#[category("Light", category_color = "#F4C542")]
+#[serde(default)]
+pub struct Light2DComponent {
+    #[property(category = "Light")]
+    pub enabled: bool,
+    /// Linear RGB.
+    #[property(min = 0.0, max = 1.0, step = 0.01, category = "Light")]
+    pub color: [f32; 3],
+    #[property(min = 0.0, max = 100.0, step = 0.05, category = "Light")]
+    pub intensity: f32,
+    /// Where the light fades to nothing, world units.
+    #[property(min = 0.01, max = 100000.0, step = 0.1, category = "Light")]
+    pub radius: f32,
+}
+
+impl Default for Light2DComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            color: [1.0, 0.85, 0.6],
+            intensity: 1.0,
+            radius: 8.0,
+        }
+    }
+}
+
+impl Light2DComponent {
+    /// The row the cascades read as an emitter: the centre (the join moves it
+    /// to the owner), the radius and the colour scaled by the intensity. All
+    /// zero while disabled or sizeless.
+    pub fn to_row(&self) -> Light2DSourceRow {
+        if !self.enabled || !(self.radius > 0.0) || !self.radius.is_finite() {
+            return Light2DSourceRow::default();
+        }
+        let scale = self.intensity.max(0.0);
+        Light2DSourceRow {
+            emitter: [
+                0.0,
+                0.0,
+                self.radius,
+                self.color[0] * scale,
+                self.color[1] * scale,
+                self.color[2] * scale,
+                0.0,
+                0.0,
+            ]
+            .map(f32::to_bits),
+        }
+    }
+}
+
+/// What shape an occluder has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Reflectable, Default)]
+pub enum OccluderShape {
+    /// A rectangle of `half_extents`.
+    #[default]
+    Box,
+    /// A disc of `radius`.
+    Circle,
+}
+
+/// A shape that blocks 2D light and so casts its shadow.
+#[engine_class(category = "Lighting 2D", clone, debug, serialize, deserialize)]
+#[category("Shape", category_color = "#4ECDC4")]
+#[serde(default)]
+pub struct Occluder2DComponent {
+    #[property(category = "Shape")]
+    pub enabled: bool,
+    #[property(category = "Shape")]
+    pub shape: OccluderShape,
+    /// Half width and half height, world units (box).
+    #[property(category = "Shape")]
+    pub half_extents: [f32; 2],
+    /// Radius, world units (circle).
+    #[property(min = 0.001, max = 100000.0, step = 0.01, category = "Shape")]
+    pub radius: f32,
+    /// Turn on top of the object's roll, degrees.
+    #[property(min = -360.0, max = 360.0, step = 1.0, category = "Shape")]
+    pub rotation_deg: f32,
+}
+
+impl Default for Occluder2DComponent {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shape: OccluderShape::Box,
+            half_extents: [0.5, 0.5],
+            radius: 0.5,
+            rotation_deg: 0.0,
+        }
+    }
+}
+
+impl Occluder2DComponent {
+    /// The row the cascades read as an occluder: centre (moved to the owner by
+    /// the join), half size, turn in radians and kind. Zero while disabled or
+    /// sizeless.
+    pub fn to_row(&self) -> Occluder2DSourceRow {
+        let (half, kind) = match self.shape {
+            OccluderShape::Box => (self.half_extents, 0u32),
+            OccluderShape::Circle => ([self.radius, self.radius], 1u32),
+        };
+        if !self.enabled || !(half[0] > 0.0 && half[1] > 0.0) || !half[0].is_finite() || !half[1].is_finite() {
+            return Occluder2DSourceRow::default();
+        }
+        Occluder2DSourceRow {
+            shape: [
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                half[0].to_bits(),
+                half[1].to_bits(),
+                self.rotation_deg.to_radians().to_bits(),
+                kind,
+                0,
+                0,
+            ],
+        }
+    }
+}
+
+#[world_component]
+impl Light2DComponent {}
+
+#[world_component]
+impl Occluder2DComponent {}
+
+/// A light's source row: the cascades' `Emitter` at the 2D origin.
+#[derive(SceneStore, bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+#[gpu(layout = packed, buffer = "light2d_sources")]
+pub struct Light2DSourceRow {
+    /// Centre, radius, colour and padding (floats, as bits).
+    #[gpu]
+    pub emitter: [u32; 8],
+}
+
+/// An occluder's source row: the cascades' `Occluder` at the 2D origin (the
+/// words are floats except the kind).
+#[derive(SceneStore, bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+#[gpu(layout = packed, buffer = "occluder2d_sources")]
+pub struct Occluder2DSourceRow {
+    /// Centre, half size, turn, kind and padding.
+    #[gpu]
+    pub shape: [u32; 8],
+}
+
+fn light_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
+    // SAFETY: SceneDB reaches this only through `Light2DComponent`'s own
+    // `ComponentId`, with a pointer to a live value.
+    let light = unsafe { &*(data as *const Light2DComponent) };
+    pulsar_scenedb::gpu::write_derived_row(mirror, row, &light.to_row(), is_new_insert);
+}
+
+fn light_clear(mirror: &GpuMirrorHandle, row: u32) {
+    pulsar_scenedb::gpu::clear_derived_row::<Light2DSourceRow>(mirror, row);
+}
+
+fn occluder_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
+    // SAFETY: as `light_dispatch`, for `Occluder2DComponent`.
+    let occluder = unsafe { &*(data as *const Occluder2DComponent) };
+    pulsar_scenedb::gpu::write_derived_row(mirror, row, &occluder.to_row(), is_new_insert);
+}
+
+fn occluder_clear(mirror: &GpuMirrorHandle, row: u32) {
+    pulsar_scenedb::gpu::clear_derived_row::<Occluder2DSourceRow>(mirror, row);
+}
+
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuMirrorRegistration {
+        component_id: pulsar_scenedb::component_id::<Light2DComponent>,
+        dispatch: light_dispatch,
+    }
+}
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuClearRegistration {
+        component_id: pulsar_scenedb::component_id::<Light2DComponent>,
+        clear: light_clear,
+    }
+}
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuMirrorRegistration {
+        component_id: pulsar_scenedb::component_id::<Occluder2DComponent>,
+        dispatch: occluder_dispatch,
+    }
+}
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuClearRegistration {
+        component_id: pulsar_scenedb::component_id::<Occluder2DComponent>,
+        clear: occluder_clear,
+    }
+}
+
+/// Registers the lighting classes' source-row columns.
+pub fn register_columns(store: &mut SceneGpuStore, device: &std::sync::Arc<wgpu::Device>) {
+    Light2DSourceRow::register_gpu_columns_growable(store, 64, device);
+    Occluder2DSourceRow::register_gpu_columns_growable(store, 64, device);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_are_the_cascades_records() {
+        assert_eq!(std::mem::size_of::<Light2DSourceRow>(), 32);
+        assert_eq!(std::mem::size_of::<Occluder2DSourceRow>(), 32);
+    }
+
+    #[test]
+    fn a_light_row_is_radius_and_scaled_colour() {
+        let row = Light2DComponent {
+            color: [1.0, 0.5, 0.0],
+            intensity: 2.0,
+            radius: 4.0,
+            ..Default::default()
+        }
+        .to_row();
+        let floats = row.emitter.map(f32::from_bits);
+        assert_eq!(floats[2], 4.0);
+        assert_eq!(&floats[3..6], &[2.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn disabled_or_sizeless_rows_are_zero() {
+        let off = Light2DComponent { enabled: false, ..Default::default() };
+        assert_eq!(off.to_row(), Light2DSourceRow::default());
+        let flat = Occluder2DComponent { half_extents: [1.0, 0.0], ..Default::default() };
+        assert_eq!(flat.to_row(), Occluder2DSourceRow::default());
+        let gone = Occluder2DComponent { enabled: false, ..Default::default() };
+        assert_eq!(gone.to_row(), Occluder2DSourceRow::default());
+    }
+
+    #[test]
+    fn a_disc_is_kind_one_with_its_radius_both_ways() {
+        let row = Occluder2DComponent {
+            shape: OccluderShape::Circle,
+            radius: 3.0,
+            ..Default::default()
+        }
+        .to_row();
+        assert_eq!(f32::from_bits(row.shape[2]), 3.0);
+        assert_eq!(f32::from_bits(row.shape[3]), 3.0);
+        assert_eq!(row.shape[5], 1);
+    }
+}

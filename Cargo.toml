@@ -1,0 +1,45 @@
+[package]
+name = "light2d_plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+description = "Lighting 2D (`pulsar.light2d`): the plugin's root crate; Light2D and Occluder2D components, their scene rows and the radiance cascades node of the Canvas slot"
+
+[features]
+default = ["gpu"]
+# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
+gpu = []
+dll = ["dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
+# No editor registrations yet; the feature exists so the installed set can name it.
+editor = []
+
+[dependencies]
+plugin_editor_api = { workspace = true, optional = true }
+pulsar_plugins = { workspace = true }
+engine_class_derive = { workspace = true }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+pulsar_reflection = { workspace = true }
+pulsar_scenedb = { workspace = true }
+pulsar_scenedb_derive = { workspace = true }
+pulsar_world_registry = { workspace = true }
+helio-core = { workspace = true }
+helio-feature-api = { workspace = true }
+helio-frame-api = { workspace = true }
+helio-scene-join = { workspace = true }
+helio-pass-radiance-cascades-2d = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+wgpu = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+helio-graph-asset = { workspace = true }
+helio-presets = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]

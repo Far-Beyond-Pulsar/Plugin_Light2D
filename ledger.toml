@@ -1,0 +1,13 @@
+# The lighting 2D plugin's rows of the SceneDB closure ledger (Pulsar-Native#1035); see plugins/vendor/sprites/ledger.toml for what the file is.
+
+[[pass]]
+crate = "helio-pass-radiance-cascades-2d"
+in_default_graph = false
+reads = ["light2d_emitters", "occluder2d_shapes"]
+owner = "helio-presets"
+disposition = "keep: the 2D pipeline's lighting (Canvas slot, after the sprites); reads light2d_emitters and occluder2d_shapes (joined from Light2DComponent and Occluder2DComponent)"
+target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
+test = "plugins/vendor/light2d/tests/graph_node.rs (the_lighting_is_in_the_2d_pipeline_and_in_no_3d_one)"
+status = "verified"
+
+
