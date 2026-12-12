@@ -145,6 +145,53 @@ impl Occluder2DComponent {
 #[world_component]
 impl Light2DComponent {}
 
+/// Half the thickness of a 2D object's pick box in Z, world units.
+const SLAB: f32 = 0.05;
+
+/// A light is picked by a small box at its object (it has no extent of its own;
+/// its radius is how far it reaches, not what one clicks).
+pub fn light2d_local_bounds(
+    world: &pulsar_scenedb::World,
+    object: pulsar_scenedb::Entity,
+) -> Option<(glam::Vec3, glam::Vec3)> {
+    use pulsar_world_registry::pulsar_scene_model::attachments::enabled_components_of;
+    if enabled_components_of::<Light2DComponent>(world, object).is_empty() {
+        return None;
+    }
+    Some((glam::Vec3::new(-0.3, -0.3, -SLAB), glam::Vec3::new(0.3, 0.3, SLAB)))
+}
+
+/// An occluder is picked by its shape.
+pub fn occluder2d_local_bounds(
+    world: &pulsar_scenedb::World,
+    object: pulsar_scenedb::Entity,
+) -> Option<(glam::Vec3, glam::Vec3)> {
+    use pulsar_world_registry::pulsar_scene_model::attachments::enabled_components_of;
+    let mut local: Option<(glam::Vec3, glam::Vec3)> = None;
+    for (_, occluder) in enabled_components_of::<Occluder2DComponent>(world, object) {
+        let half = match occluder.shape {
+            OccluderShape::Box => occluder.half_extents,
+            OccluderShape::Circle => [occluder.radius, occluder.radius],
+        };
+        if !(half[0] > 0.0 && half[1] > 0.0) {
+            continue;
+        }
+        let turn = occluder.rotation_deg.to_radians();
+        // The box around the turned shape.
+        let (s, c) = turn.sin_cos();
+        let (hx, hy) = (
+            half[0] * c.abs() + half[1] * s.abs(),
+            half[0] * s.abs() + half[1] * c.abs(),
+        );
+        let (min, max) = (glam::Vec3::new(-hx, -hy, -SLAB), glam::Vec3::new(hx, hy, SLAB));
+        local = Some(match local {
+            Some((lo, hi)) => (lo.min(min), hi.max(max)),
+            None => (min, max),
+        });
+    }
+    local
+}
+
 #[world_component]
 impl Occluder2DComponent {}
 

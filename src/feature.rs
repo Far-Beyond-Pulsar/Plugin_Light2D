@@ -9,11 +9,6 @@ use helio_pass_radiance_cascades_2d::{
 
 use crate::rows::{EMITTERS, OCCLUDERS};
 
-/// The light an unlit corner of a lit 2D world keeps (linear RGB): dim, so
-/// lights read, and not black, so the world stays legible.
-pub const AMBIENT: [f32; 3] = [0.10, 0.11, 0.14];
-/// How strongly the cascades' radiance is added to the ambient.
-pub const EXPOSURE: f32 = 1.0;
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
 /// sprites (order 0), only while a light is in the scene.
@@ -34,6 +29,11 @@ impl Feature for Light2DFeature {
                 "Passes: Output",
                 "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light is left unlit.",
                 |build| {
+                    let settings = build
+                        .env
+                        .setting::<crate::Light2DSettings>()
+                        .copied()
+                        .unwrap_or_default();
                     let device = build.env.device;
                     let queue = build.env.queue;
                     let frame = build.env.frame;
@@ -68,8 +68,8 @@ impl Feature for Light2DFeature {
                         queue,
                         frame.surface_format,
                         cascades.radiance_view(),
-                        AMBIENT,
-                        EXPOSURE,
+                        settings.ambient,
+                        settings.exposure,
                     )
                     .with_rows_membership(EMITTERS);
                     build.graph.add_pass(Box::new(cascades));
