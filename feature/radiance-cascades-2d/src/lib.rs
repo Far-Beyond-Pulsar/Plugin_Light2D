@@ -1157,7 +1157,19 @@ impl RenderPass for RadianceCascadesCompositePass {
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
-        self.member_rows.is_none_or(|rows| scene.holds_rows(rows))
+        let Some(rows) = self.member_rows else {
+            return true;
+        };
+        let member = scene.holds_rows(rows);
+        // Logged on a change only: why a 2D world is lit or not.
+        static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+        if LAST.swap(member as u8, std::sync::atomic::Ordering::Relaxed) != member as u8 {
+            let present = scene
+                .scene_buffers()
+                .is_some_and(|buffers| buffers.get(helio_core::BufferKey::of(rows)).is_some());
+            log::info!("2D lighting: emitter rows `{rows}` buffer present: {present}, live: {member}");
+        }
+        member
     }
 
     fn render_pass_descriptor_with_storage<'a>(

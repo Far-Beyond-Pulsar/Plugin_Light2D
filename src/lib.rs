@@ -11,9 +11,11 @@ pulsar_plugins::installed!("pulsar-plugin.toml", build);
 mod components;
 mod feature;
 pub mod rows;
+mod settings;
 
 pub use components::*;
-pub use feature::{Light2DFeature, AMBIENT, EXPOSURE};
+pub use feature::Light2DFeature;
+pub use settings::{Light2DSettings, LIGHT2D};
 
 /// The placed emitters the cascades read.
 pub const EMITTER_ROWS: helio_core::BufferContract<[u32; 8]> =
@@ -42,6 +44,21 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     p.components().class::<Light2DComponent>(ClassSpec::default());
     p.components().class::<Occluder2DComponent>(ClassSpec::default());
+    // Picking and framing: a light by a small box, an occluder by its shape.
+    p.add(engine_backend::subsystems::render::helio_renderer::ContentGeometryRegistration {
+        origin: p.origin(),
+        name: "light2d.lights",
+        local_bounds: light2d_local_bounds,
+        hit: |_, _, _, _| None,
+        triangles: |_, _| {},
+    });
+    p.add(engine_backend::subsystems::render::helio_renderer::ContentGeometryRegistration {
+        origin: p.origin(),
+        name: "light2d.occluders",
+        local_bounds: occluder2d_local_bounds,
+        hit: |_, _, _, _| None,
+        triangles: |_, _| {},
+    });
     p.add(SceneRowsRegistration {
         origin: p.origin(),
         name: "light2d.rows",
@@ -51,8 +68,20 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(RenderFeatureRegistration {
         origin: p.origin(),
         features: render_features,
-        configure: |config| config,
+        configure: |config| {
+            use engine_backend::subsystems::render::helio_renderer::project_settings;
+            config.with_feature(Light2DSettings::from_settings(&project_settings::resolved(
+                &LIGHT2D,
+            )))
+        },
     });
+    // The project's `light2d` settings group.
+    p.add(
+        pulsar_settings::project::rendering::SettingsGroupRegistration {
+            origin: p.origin(),
+            group: &LIGHT2D,
+        },
+    );
 }
 
 #[cfg(feature = "dll")]

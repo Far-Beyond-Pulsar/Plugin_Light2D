@@ -23,7 +23,10 @@ pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scenedb_derive = { workspace = true }
 pulsar_world_registry = { workspace = true }
+glam = { workspace = true }
 helio-core = { workspace = true }
+helio-settings = { workspace = true }
+pulsar_settings = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-scene-join = { workspace = true }
