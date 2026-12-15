@@ -3,7 +3,7 @@
 [[pass]]
 crate = "helio-pass-radiance-cascades-2d"
 in_default_graph = false
-reads = ["light2d_emitters", "occluder2d_shapes"]
+reads = []
 owner = "helio-presets"
 disposition = "keep: the 2D pipeline's lighting (Canvas slot, after the sprites); reads light2d_emitters and occluder2d_shapes (joined from Light2DComponent and Occluder2DComponent)"
 target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
@@ -11,3 +11,45 @@ test = "plugins/vendor/light2d/tests/graph_node.rs (the_lighting_is_in_the_2d_pi
 status = "verified"
 
 
+
+# -- 2D lighting GPU buffer rows (Pulsar-Native#2312 gate run) --
+
+[[buffer]]
+key = "light2d_emitters"
+producers = []
+consumers = ["light2d_plugin"]
+owner = "light2d_plugin"
+disposition = "keep: the joined 2D emitter list read by helio-pass-radiance-cascades-2d (.agents/2D_PLAN.md)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers the 2D rows yet (#2312)"
+status = "unverified"
+
+[[buffer]]
+key = "light2d_sources"
+producers = ["Light2DSourceRow"]
+consumers = []
+owner = "light2d_plugin"
+disposition = "keep: Light2DComponent's source rows, the join input of light2d_emitters (.agents/2D_PLAN.md)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers the 2D rows yet (#2312)"
+status = "unverified"
+
+[[buffer]]
+key = "occluder2d_shapes"
+producers = []
+consumers = ["light2d_plugin"]
+owner = "light2d_plugin"
+disposition = "keep: the joined 2D occluder shapes read by helio-pass-radiance-cascades-2d (.agents/2D_PLAN.md)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers the 2D rows yet (#2312)"
+status = "unverified"
+
+[[buffer]]
+key = "occluder2d_sources"
+producers = ["Occluder2DSourceRow"]
+consumers = ["light2d_plugin"]
+owner = "light2d_plugin"
+disposition = "keep: Occluder2DComponent's source rows, the join input of occluder2d_shapes (.agents/2D_PLAN.md)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers the 2D rows yet (#2312)"
+status = "unverified"
