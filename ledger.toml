@@ -1,5 +1,83 @@
 # The lighting 2D plugin's rows of the SceneDB closure ledger (Pulsar-Native#1035); see plugins/vendor/sprites/ledger.toml for what the file is.
 
+[[class]]
+name = "Light2DComponent"
+category = "Lighting 2D"
+world_registered = true
+own_gpu_columns = true
+owner = "light2d_plugin::components"
+disposition = "keep: owns a 2D point light. Its derived Light2DSourceRow supplies the light join with the emitter radius and colour."
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this row yet (#2312)"
+status = "unverified"
+
+[[class]]
+name = "Occluder2DComponent"
+category = "Lighting 2D"
+world_registered = true
+own_gpu_columns = true
+owner = "light2d_plugin::components"
+disposition = "keep: owns a shape that blocks 2D light. Its derived Occluder2DSourceRow supplies the occluder join with the shape and its dimensions."
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this row yet (#2312)"
+status = "unverified"
+
+[[schema]]
+type = "Light2DComponent"
+path = "light2d_plugin::components::Light2DComponent"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "light2d_plugin::components::light_dispatch writes Light2DSourceRow; light_clear zeroes the derived row"
+owner = "light2d_plugin::components"
+disposition = "keep: manual GPU mirror and clear registrations dispatch to Light2DSourceRow, which owns the GPU columns"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this schema lifecycle row yet (#2312)"
+status = "unverified"
+
+[[schema]]
+type = "Light2DSourceRow"
+path = "light2d_plugin::components::Light2DSourceRow"
+buffers = ["light2d_sources"]
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "light2d_plugin::components::light_dispatch writes the derived row; the component removal callback clears it"
+owner = "light2d_plugin::components"
+disposition = "keep: the fixed-size input to the 2D emitter join (light2d_sources)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this schema lifecycle row yet (#2312)"
+status = "unverified"
+
+[[schema]]
+type = "Occluder2DComponent"
+path = "light2d_plugin::components::Occluder2DComponent"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "light2d_plugin::components::occluder_dispatch writes Occluder2DSourceRow; occluder_clear zeroes the derived row"
+owner = "light2d_plugin::components"
+disposition = "keep: manual GPU mirror and clear registrations dispatch to Occluder2DSourceRow, which owns the GPU columns"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this schema lifecycle row yet (#2312)"
+status = "unverified"
+
+[[schema]]
+type = "Occluder2DSourceRow"
+path = "light2d_plugin::components::Occluder2DSourceRow"
+buffers = ["occluder2d_sources"]
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "light2d_plugin::components::occluder_dispatch writes the derived row; the component removal callback clears it"
+owner = "light2d_plugin::components"
+disposition = "keep: the fixed-size input to the 2D occluder join (occluder2d_sources)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this schema lifecycle row yet (#2312)"
+status = "unverified"
+
 [[pass]]
 crate = "helio-pass-radiance-cascades-2d"
 in_default_graph = false
