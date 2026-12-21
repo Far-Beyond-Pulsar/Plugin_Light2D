@@ -45,20 +45,34 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components().class::<Light2DComponent>(ClassSpec::default());
     p.components().class::<Occluder2DComponent>(ClassSpec::default());
     // Picking and framing: a light by a small box, an occluder by its shape.
-    p.add(engine_backend::subsystems::render::helio_renderer::ContentGeometryRegistration {
-        origin: p.origin(),
-        name: "light2d.lights",
-        local_bounds: light2d_local_bounds,
-        hit: |_, _, _, _| None,
-        triangles: |_, _| {},
-    });
-    p.add(engine_backend::subsystems::render::helio_renderer::ContentGeometryRegistration {
-        origin: p.origin(),
-        name: "light2d.occluders",
-        local_bounds: occluder2d_local_bounds,
-        hit: |_, _, _, _| None,
-        triangles: |_, _| {},
-    });
+    p.add(
+        engine_backend::subsystems::render::helio_renderer::PickRegistration {
+            origin: p.origin(),
+            name: "light2d.lights",
+            shape: |world, object| {
+                light2d_local_bounds(world, object).map(|(min, max)| {
+                    engine_backend::subsystems::render::helio_renderer::PickShape::Box { min, max }
+                })
+            },
+            hit: None,
+            triangles: None,
+            sub_objects: None,
+        },
+    );
+    p.add(
+        engine_backend::subsystems::render::helio_renderer::PickRegistration {
+            origin: p.origin(),
+            name: "light2d.occluders",
+            shape: |world, object| {
+                occluder2d_local_bounds(world, object).map(|(min, max)| {
+                    engine_backend::subsystems::render::helio_renderer::PickShape::Box { min, max }
+                })
+            },
+            hit: None,
+            triangles: None,
+            sub_objects: None,
+        },
+    );
     p.add(SceneRowsRegistration {
         origin: p.origin(),
         name: "light2d.rows",
