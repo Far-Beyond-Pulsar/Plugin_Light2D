@@ -2,13 +2,14 @@
 //! and occluders, multiplied onto the canvas the sprites drew.
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_frame_api::canvas::LAYER_USERS;
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_radiance_cascades_2d::{
-    scene_size_for, RadianceCascades2DPass, RadianceCascadesCompositePass,
+    scene_size_for, LayerRows, RadianceCascades2DPass, RadianceCascadesCompositePass,
     RadianceCascadesConfig, SceneRows,
 };
 
-use crate::rows::{EMITTERS, ENVIRONMENTS, MAX_LIGHTS, MAX_OCCLUDERS, OCCLUDERS};
+use crate::rows::{EMITTERS, ENVIRONMENTS, EXCLUDERS, MAX_LIGHTS, MAX_OCCLUDERS, OCCLUDERS};
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
 /// sprites (order 0), only while a light or an environment is in the scene.
@@ -23,12 +24,17 @@ impl Feature for Light2DFeature {
         registrar.consumes(crate::EMITTER_ROWS);
         registrar.consumes(crate::OCCLUDER_ROWS);
         registrar.consumes(crate::ENVIRONMENT_ROWS);
+        for excluders in crate::EXCLUDER_ROWS {
+            registrar.consumes(excluders);
+        }
+        registrar.consumes(helio_frame_api::canvas::LAYER_USERS[0]);
+        registrar.consumes(helio_frame_api::canvas::LAYER_USERS[1]);
         registrar.node(
             pass_node(
                 "light2d_world",
                 "Canvas: 2D Lighting",
                 "Passes: Output",
-                "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light and no 2D lighting environment is left unlit.",
+                "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light and no 2D lighting environment is left unlit. Sprites marked unlit are left as drawn, and a light layer is solved on its own only while its lights differ.",
                 |build| {
                     let settings = build
                         .env
@@ -72,6 +78,10 @@ impl Feature for Light2DFeature {
                         emitters: EMITTERS,
                         occluders: OCCLUDERS,
                         environment: ENVIRONMENTS,
+                    })
+                    .with_light_layers(LayerRows {
+                        users: [LAYER_USERS[0].name(), LAYER_USERS[1].name()],
+                        excluders: EXCLUDERS,
                     })
                     .follow_frame_view();
                     let composite = RadianceCascadesCompositePass::new(

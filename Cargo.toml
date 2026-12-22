@@ -17,6 +17,7 @@ editor = []
 [dependencies]
 plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
+helio_component = { workspace = true }
 engine_class_derive = { workspace = true }
 engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
 pulsar_reflection = { workspace = true }

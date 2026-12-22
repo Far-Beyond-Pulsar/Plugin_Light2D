@@ -14,6 +14,8 @@ struct SceneUniforms {
     occupancy_origin: vec2<f32>,
     scene_size: vec2<f32>,
     occluder_count: u32,
+    // The light layer this solve is for, as its bit.
+    layer_bit: u32,
 }
 
 // A shape that blocks light, from the scene's occluder rows (32 bytes): the
@@ -36,6 +38,8 @@ struct Emitter {
     b: f32,
     // Radius of the glowing disc; 0 for none.
     source: f32,
+    // The bits of the light layers this light leaves dark.
+    excluded: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -92,12 +96,21 @@ fn cs_build_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var i = 0u; i < u.emitter_count; i = i + 1u) {
         let e = emitters[i];
         let d = distance(world, e.pos);
+        // A light that leaves this solve's layer dark still has its disc in the
+        // scene, so the shadows of the other lights are the same on every
+        // layer; it just gives no light.
+        let shines = (e.excluded & u.layer_bit) == 0u;
         // Inside a light's disc the texel is the source itself: it emits the
         // light's colour and occludes, so rays hit it and see it, and it
         // casts shadows of other light's glow like any shape.
         if (e.source > 0.0 && d <= max(e.source, texel * 0.75)) {
             occluded = 1.0;
-            rgb += vec3<f32>(e.r, e.g, e.b);
+            if (shines) {
+                rgb += vec3<f32>(e.r, e.g, e.b);
+            }
+            continue;
+        }
+        if (!shines) {
             continue;
         }
         let falloff = clamp(1.0 - d / max(e.radius, 1.0), 0.0, 1.0);

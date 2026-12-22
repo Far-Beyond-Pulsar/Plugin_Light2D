@@ -27,6 +27,12 @@ struct Environment {
 @group(0) @binding(1) var radiance_tex: texture_2d<f32>;
 @group(0) @binding(2) var radiance_sampler: sampler;
 @group(0) @binding(3) var<storage, read> environments: array<Environment>;
+// Bound by `fs_masked` only: the radiance of light layers 1 and 2 (layer 0's
+// is `radiance_tex`) and the canvas lit mask (`helio_frame_api::canvas`: R
+// the unlit share of the pixel, G layer 1's, B layer 2's, the rest layer 0's).
+@group(0) @binding(4) var radiance_layer1: texture_2d<f32>;
+@group(0) @binding(5) var radiance_layer2: texture_2d<f32>;
+@group(0) @binding(6) var lit_mask: texture_2d<f32>;
 
 // The ambient (`xyz`) and exposure (`w`) that apply: the environment in use
 // with the highest priority (the first on a tie), else the constants.
@@ -71,4 +77,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let radiance = textureSample(radiance_tex, radiance_sampler, in.uv).rgb;
     let lit = in.lighting.xyz + radiance * in.lighting.w;
     return vec4<f32>(lit, 1.0);
+}
+
+// With a lit mask: each share of the pixel is multiplied by its own layer's
+// light, the unlit share by 1.
+@fragment
+fn fs_masked(in: VsOut) -> @location(0) vec4<f32> {
+    let mask = textureSample(lit_mask, radiance_sampler, in.uv);
+    let unlit = mask.r;
+    let layer1 = mask.g;
+    let layer2 = mask.b;
+    let layer0 = max(1.0 - unlit - layer1 - layer2, 0.0);
+    let radiance = textureSample(radiance_tex, radiance_sampler, in.uv).rgb * layer0
+        + textureSample(radiance_layer1, radiance_sampler, in.uv).rgb * layer1
+        + textureSample(radiance_layer2, radiance_sampler, in.uv).rgb * layer2;
+    let lit = in.lighting.xyz * (layer0 + layer1 + layer2) + radiance * in.lighting.w;
+    return vec4<f32>(vec3<f32>(unlit) + lit, 1.0);
 }

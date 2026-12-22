@@ -23,6 +23,12 @@ pub const EMITTER_ROWS: helio_core::BufferContract<[u32; 8]> =
 /// The placed occluder shapes the cascades read.
 pub const OCCLUDER_ROWS: helio_core::BufferContract<[u32; 8]> =
     helio_core::BufferContract::new(rows::OCCLUDERS);
+/// One row while some light leaves a light layer dark ([`rows::EXCLUDERS`]).
+pub const EXCLUDER_ROWS: [helio_core::BufferContract<u32>; 3] = [
+    helio_core::BufferContract::new(rows::EXCLUDERS[0]),
+    helio_core::BufferContract::new(rows::EXCLUDERS[1]),
+    helio_core::BufferContract::new(rows::EXCLUDERS[2]),
+];
 /// The placed lighting environments the composite reads.
 pub const ENVIRONMENT_ROWS: helio_core::BufferContract<[u32; 8]> =
     helio_core::BufferContract::new(rows::ENVIRONMENTS);
@@ -45,9 +51,18 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     use engine_backend::scene::{ClassSpec, ComponentsBuilder};
     use engine_backend::subsystems::render::RenderFeatureRegistration;
 
-    p.components().class::<Light2DComponent>(ClassSpec::default());
-    p.components().class::<Occluder2DComponent>(ClassSpec::default());
-    p.components().class::<Light2DEnvironmentComponent>(ClassSpec::default());
+    p.components()
+        .class::<Light2DComponent>(ClassSpec::default());
+    // A light an author adds starts with a small glowing disc, so it shows.
+    p.add(helio_component::asset_component::NewComponentRegistration {
+        origin: p.origin(),
+        class_name: LIGHT_2D_CLASS_NAME,
+        seed: seed_new_light2d,
+    });
+    p.components()
+        .class::<Occluder2DComponent>(ClassSpec::default());
+    p.components()
+        .class::<Light2DEnvironmentComponent>(ClassSpec::default());
     // Picking and framing: a light by a small box, an occluder by its shape.
     p.add(
         engine_backend::subsystems::render::helio_renderer::PickRegistration {
@@ -111,7 +126,11 @@ mod tests {
     fn registers_its_feature() {
         let features =
             engine_backend::subsystems::render::helio_renderer::render_features::plugin_features();
-        assert!(features.ids().contains(&"helio.light2d"), "{:?}", features.ids());
+        assert!(
+            features.ids().contains(&"helio.light2d"),
+            "{:?}",
+            features.ids()
+        );
     }
 
     #[test]
