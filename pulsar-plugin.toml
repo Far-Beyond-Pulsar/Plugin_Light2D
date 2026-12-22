@@ -6,7 +6,7 @@ description = "2D lights and shadow-casting occluders for sprite worlds: global 
 enabled_by_default = true
 provides = [
     { id = "pulsar.light2d.classes", kind = "class", members = ["Light2DComponent", "Occluder2DComponent", "Light2DEnvironmentComponent"], version = 1 },
-    { id = "pulsar.light2d.rows", kind = "buffer", members = ["light2d_emitters", "occluder2d_shapes", "light2d_environment"] },
+    { id = "pulsar.light2d.rows", kind = "buffer", members = ["light2d_emitters", "occluder2d_shapes", "light2d_environment", "light2d_layer0_excluders", "light2d_layer1_excluders", "light2d_layer2_excluders"] },
 ]
 requires = []
 root = "light2d_plugin"

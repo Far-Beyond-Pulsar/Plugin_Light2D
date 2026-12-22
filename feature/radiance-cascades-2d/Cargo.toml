@@ -6,6 +6,7 @@ license = "MPL-2.0"
 
 [dependencies]
 helio-core = { workspace = true }
+helio-frame-api = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 pulsar_scenedb = { workspace = true }

@@ -26,6 +26,7 @@ pub const ENVIRONMENT_SOURCES_BUFFER: &str = "light2d_environment_sources";
 /// bounces off nothing but the occluders it meets.
 #[engine_class(category = "Lighting 2D", clone, debug, serialize, deserialize)]
 #[category("Light", category_color = "#F4C542")]
+#[category("Light Layers", category_color = "#F4A742")]
 #[serde(default)]
 pub struct Light2DComponent {
     #[property(category = "Light")]
@@ -44,6 +45,30 @@ pub struct Light2DComponent {
     /// through the occluders it falls on.
     #[property(min = 0.0, max = 1000.0, step = 0.05, category = "Light")]
     pub source_radius: f32,
+    /// Light the sprites of light layer 0 (every sprite, unless it says
+    /// otherwise, and the background).
+    #[property(category = "Light Layers")]
+    pub lights_layer_0: bool,
+    /// Light the sprites of light layer 1.
+    #[property(category = "Light Layers")]
+    pub lights_layer_1: bool,
+    /// Light the sprites of light layer 2. Every occluder shadows every
+    /// layer, whatever a light lights.
+    #[property(category = "Light Layers")]
+    pub lights_layer_2: bool,
+}
+
+/// The source radius a light added in the editor starts with, world units:
+/// small, but enough that a light with nothing near it to block it still shows.
+pub const NEW_LIGHT_SOURCE_RADIUS: f32 = 0.25;
+
+/// Gives a light added by an author its [`NEW_LIGHT_SOURCE_RADIUS`]. Loaded,
+/// copied and rebuilt lights keep what they have; [`Default`] stays 0, so a
+/// level without the field is unchanged.
+pub fn seed_new_light2d(value: &mut dyn std::any::Any) {
+    if let Some(light) = value.downcast_mut::<Light2DComponent>() {
+        light.source_radius = NEW_LIGHT_SOURCE_RADIUS;
+    }
 }
 
 impl Default for Light2DComponent {
@@ -54,6 +79,9 @@ impl Default for Light2DComponent {
             intensity: 1.0,
             radius: 8.0,
             source_radius: 0.0,
+            lights_layer_0: true,
+            lights_layer_1: true,
+            lights_layer_2: true,
         }
     }
 }
@@ -72,19 +100,33 @@ impl Light2DComponent {
         } else {
             0.0
         };
-        Light2DSourceRow {
-            emitter: [
-                0.0,
-                0.0,
-                self.radius,
-                self.color[0] * scale,
-                self.color[1] * scale,
-                self.color[2] * scale,
-                source,
-                0.0,
-            ]
-            .map(f32::to_bits),
-        }
+        let mut emitter = [
+            0.0,
+            0.0,
+            self.radius,
+            self.color[0] * scale,
+            self.color[1] * scale,
+            self.color[2] * scale,
+            source,
+            0.0,
+        ]
+        .map(f32::to_bits);
+        emitter[7] = self.excluded_layers();
+        Light2DSourceRow { emitter }
+    }
+
+    /// The bits of the light layers this light leaves dark (word 7 of its
+    /// row): inverted, so that a zero word lights every layer.
+    pub fn excluded_layers(&self) -> u32 {
+        [
+            self.lights_layer_0,
+            self.lights_layer_1,
+            self.lights_layer_2,
+        ]
+        .iter()
+        .enumerate()
+        .filter(|(_, lit)| !**lit)
+        .fold(0, |bits, (layer, _)| bits | 1 << layer)
     }
 }
 
@@ -310,7 +352,8 @@ impl Occluder2DComponent {}
 #[repr(C)]
 #[gpu(layout = packed, buffer = "light2d_sources")]
 pub struct Light2DSourceRow {
-    /// Centre, radius, colour, source radius and padding (floats, as bits).
+    /// Centre, radius, colour, source radius (floats, as bits) and the
+    /// excluded light layers.
     #[gpu]
     pub emitter: [u32; 8],
 }
@@ -411,6 +454,31 @@ mod tests {
         assert_eq!(f32::from_bits(row.emitter[6]), 0.75);
         let bad = Light2DComponent { source_radius: -1.0, ..Default::default() }.to_row();
         assert_eq!(f32::from_bits(bad.emitter[6]), 0.0);
+    }
+
+    #[test]
+    fn the_row_carries_the_excluded_layers() {
+        assert_eq!(Light2DComponent::default().to_row().emitter[7], 0);
+        let light = Light2DComponent {
+            lights_layer_0: false,
+            lights_layer_2: false,
+            ..Default::default()
+        };
+        assert_eq!(light.to_row().emitter[7], 0b101);
+    }
+
+    /// Only authoring a new light gives it a source disc: the class default,
+    /// which a level without the field loads with, stays 0.
+    #[test]
+    fn a_new_light_gets_a_source_radius_and_the_default_does_not() {
+        assert_eq!(Light2DComponent::default().source_radius, 0.0);
+        let mut light = Light2DComponent::default();
+        seed_new_light2d(&mut light);
+        assert_eq!(light.source_radius, NEW_LIGHT_SOURCE_RADIUS);
+        assert!(NEW_LIGHT_SOURCE_RADIUS > 0.0);
+        let loaded: Light2DComponent = serde_json::from_str(r#"{"radius": 3.0}"#).unwrap();
+        assert_eq!(loaded.source_radius, 0.0);
+        assert!(loaded.lights_layer_0 && loaded.lights_layer_1 && loaded.lights_layer_2);
     }
 
     #[test]

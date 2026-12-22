@@ -31,6 +31,17 @@ const OCCLUDER_PLACEMENT: Placement =
 
 /// The word of an environment row saying it is in use.
 const ON_WORD: u32 = 0;
+/// The word of an emitter row holding the layers it leaves dark.
+const EXCLUDED_WORD: u32 = 7;
+
+/// One row while some light leaves light layer `n` (0, 1 or 2) dark: the
+/// cascades solve a layer on its own only while its lights can differ from
+/// layer 0's.
+pub const EXCLUDERS: [&str; 3] = [
+    "light2d_layer0_excluders",
+    "light2d_layer1_excluders",
+    "light2d_layer2_excluders",
+];
 
 /// The lights', occluders' and environments' row join.
 pub fn scene_rows(device: &wgpu::Device, keys: RowJoinKeys) -> RowJoin {
@@ -42,11 +53,27 @@ pub fn scene_rows(device: &wgpu::Device, keys: RowJoinKeys) -> RowJoin {
             .gated_on(SIZE_WORD)
             .packed(capacity)
     };
+    let excluders = |layer: usize| {
+        RowTable::new(
+            "Light 2D Layer Excluders",
+            BufferKey::of(EXCLUDERS[layer]),
+            BufferKey::of(LIGHT_SOURCES_BUFFER),
+            ROW_BYTES,
+            1,
+            GATE_HIDDEN,
+        )
+        .slice(EXCLUDED_WORD, 1)
+        .gated_on_bits(EXCLUDED_WORD, 1 << layer)
+        .packed(1)
+    };
     RowJoin::new(
         device,
         "Light2DRows",
         keys,
         vec![
+            excluders(0),
+            excluders(1),
+            excluders(2),
             table(
                 "Light 2D Rows",
                 BufferKey::of(EMITTERS),

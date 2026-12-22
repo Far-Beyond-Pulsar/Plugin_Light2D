@@ -11,6 +11,13 @@
 //! — no Cargo dependency between them, just a texture view handed from one
 //! to the other at graph-construction time:
 //!
+//! Light layers and unlit draws (`helio_frame_api::canvas`): a layer whose
+//! lights differ from layer 0's gets its own solve ([`LayerRows`]; the
+//! distance field is shared), and the composite reads the canvas lit mask when
+//! the frame has one, multiplying each pixel by its share of each layer's
+//! light. Without either it is one solve and the plain multiply. Occluders
+//! shadow every layer.
+//!
 //! The scene texture is a share of the output (`RadianceCascadesConfig::output_share`):
 //! a resize replaces it and the other scene-sized textures.
 //!
@@ -50,10 +57,13 @@
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result};
+use helio_frame_api::canvas::{LIGHT_LAYERS as CANVAS_LIGHT_LAYERS, LIT_MASK};
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 const WG_SIZE: u32 = 8;
+
+const LIGHT_LAYERS: usize = CANVAS_LIGHT_LAYERS as usize;
 
 /// Bytes of one `Emitter` or `Occluder` record.
 const OCCLUDER_BYTES: u64 = 32;
@@ -79,7 +89,11 @@ fn jfa_passes_for(w: u32, h: u32) -> u32 {
 /// The scene texture of an `output` of this size at `share` of it on each side:
 /// at least one texel and never larger than the output.
 pub fn scene_size_for(output: [u32; 2], share: f32) -> (u32, u32) {
-    let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 1.0 };
+    let share = if share.is_finite() {
+        share.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let side = |size: u32| ((size as f32 * share).round() as u32).clamp(1, size.max(1));
     (side(output[0]), side(output[1]))
 }
@@ -133,7 +147,9 @@ struct SceneUniforms {
     occupancy_origin: [f32; 2],
     scene_size: [f32; 2],
     occluder_count: u32,
-    _pad: [u32; 3],
+    /// The light layer this solve is for, as its bit.
+    layer_bit: u32,
+    _pad: [u32; 2],
 }
 
 /// Scene rows a host publishes for the passes to read instead of caller-owned
@@ -146,6 +162,27 @@ pub struct SceneRows {
     /// The level's lighting environments, which also keep the pass running in
     /// a scene with no light (`RadianceCascadesCompositePass`).
     pub environment: &'static str,
+}
+
+/// Scene rows that say which light layers need a solve of their own
+/// (`helio_frame_api::canvas`): while something on the canvas is on layer 1 or
+/// 2 (`users`), and some light leaves that layer or layer 0 dark
+/// (`excluders`). Any other layer has layer 0's lights and shares its solve.
+#[derive(Clone, Copy)]
+pub struct LayerRows {
+    pub users: [&'static str; 2],
+    pub excluders: [&'static str; 3],
+}
+
+/// The layers to solve (bit per layer, bit 0 always): see [`LayerRows`].
+pub fn solved_layers(used: [bool; 2], excluders: [bool; 3]) -> u32 {
+    let mut layers = 1;
+    for layer in 1..LIGHT_LAYERS {
+        if used[layer - 1] && (excluders[layer] || excluders[0]) {
+            layers |= 1 << layer;
+        }
+    }
+    layers
 }
 
 /// The scene rows' buffers this pass has bound, by handle epoch.
@@ -308,9 +345,17 @@ pub struct RadianceCascades2DPass {
     emitter_count: u32,
     dirty: bool,
 
-    scene_uniform_buf: wgpu::Buffer,
+    /// One per light layer: the same uniforms, each naming its layer.
+    scene_uniform_bufs: [wgpu::Buffer; LIGHT_LAYERS],
     scene_pipeline: wgpu::ComputePipeline,
-    scene_bind_group: wgpu::BindGroup,
+    /// One per solve of `targets`, in order.
+    scene_bind_groups: Vec<wgpu::BindGroup>,
+    /// The scene rows' buffers, once published.
+    row_emitters: Option<wgpu::Buffer>,
+    row_occluders: Option<wgpu::Buffer>,
+    layer_rows: Option<LayerRows>,
+    /// The layers the scene wants solved (`is_member`).
+    wanted_layers: u32,
     occupancy_buf: Arc<wgpu::Buffer>,
     emitters_buf: Arc<wgpu::Buffer>,
     occluders_buf: Arc<wgpu::Buffer>,
@@ -340,8 +385,9 @@ struct Layouts {
     sampler: wgpu::Sampler,
 }
 
-/// The finished radiance view and how many times it was replaced.
-type SharedRadiance = Arc<Mutex<(wgpu::TextureView, u64)>>;
+/// The finished radiance view of each light layer and how many times they
+/// were replaced.
+type SharedRadiance = Arc<Mutex<([wgpu::TextureView; LIGHT_LAYERS], u64)>>;
 
 /// The scene-sized textures and bind groups over them: replaced as one on a
 /// resize, which frees the old ones.
@@ -349,13 +395,38 @@ struct Targets {
     scene_w: u32,
     scene_h: u32,
     cascade_count: u32,
-    scene_view: wgpu::TextureView,
+    /// The light layers solved (bit per layer; bit 0 always).
+    layers: u32,
     seed_bind_group: wgpu::BindGroup,
     jfa_step_bind_groups: Vec<wgpu::BindGroup>,
     dist_bind_group: wgpu::BindGroup,
+    /// One per solved layer, lowest first: layer 0's always.
+    solves: Vec<Solve>,
+}
+
+/// The textures of one light layer's solve. The distance field is shared:
+/// occluders are the same for every layer.
+struct Solve {
+    layer: u32,
+    scene_view: wgpu::TextureView,
     /// Indexed by cascade level (0 = finest); dispatched in reverse order.
     cascade_bind_groups: Vec<wgpu::BindGroup>,
     radiance_view: wgpu::TextureView,
+}
+
+impl Targets {
+    /// Each layer's finished radiance: a layer without a solve of its own has
+    /// layer 0's lights.
+    fn radiance(&self) -> [wgpu::TextureView; LIGHT_LAYERS] {
+        std::array::from_fn(|layer| {
+            self.solves
+                .iter()
+                .find(|solve| solve.layer == layer as u32)
+                .unwrap_or(&self.solves[0])
+                .radiance_view
+                .clone()
+        })
+    }
 }
 
 impl Targets {
@@ -366,22 +437,28 @@ impl Targets {
         scene_h: u32,
         base_ray_count: f32,
         base_pixels_between_probes: f32,
+        layers: u32,
     ) -> Self {
         let cascade_count = cascade_count_for(scene_w, scene_h, base_ray_count);
         let jfa_passes = jfa_passes_for(scene_w, scene_h);
         log::info!(
-            "[helio-pass-radiance-cascades-2d] {scene_w}x{scene_h} scene, {cascade_count} cascades, {jfa_passes} JFA passes"
+            "[helio-pass-radiance-cascades-2d] {scene_w}x{scene_h} scene, {cascade_count} cascades, {jfa_passes} JFA passes, light layers {layers:#05b}"
         );
         let view = |label| {
             create_storage_texture(device, label, scene_w, scene_h)
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let scene_view = view("RC Scene");
+        // Layer 0 is always solved; its scene seeds the distance field.
+        let solved: Vec<u32> = (0..LIGHT_LAYERS as u32)
+            .filter(|layer| *layer == 0 || layers & (1 << layer) != 0)
+            .collect();
+        let scene_views: Vec<_> = solved.iter().map(|_| view("RC Scene")).collect();
         let jfa_a_view = view("RC JFA A");
         let jfa_b_view = view("RC JFA B");
         let dist_view = view("RC Distance");
-        let cascade_a_view = view("RC Cascade A");
-        let cascade_b_view = view("RC Cascade B");
+        // The merge ping-pongs between a solve's own result texture and one
+        // scratch texture the solves share (they run one after another).
+        let scratch_view = view("RC Cascade Scratch");
         let dummy_last_view = create_storage_texture(device, "RC Cascade Dummy (top level)", 1, 1)
             .create_view(&wgpu::TextureViewDescriptor::default());
         let uniform = |label, bytes: &[u8]| {
@@ -410,7 +487,7 @@ impl Targets {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                    resource: wgpu::BindingResource::TextureView(&scene_views[0]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -494,96 +571,103 @@ impl Targets {
         // therefore always the *other* texture from this iteration's own
         // output, except the very first iteration (the top cascade), which
         // has no coarser level to merge and reads an unused 1x1 dummy.
-        let mut cascade_bind_groups: Vec<Option<wgpu::BindGroup>> =
-            (0..cascade_count).map(|_| None).collect();
-        for k in 0..cascade_count {
-            let i = cascade_count - 1 - k;
-            let is_top = i == cascade_count - 1;
-            let out_is_a = k % 2 == 0;
-            let out_view = if out_is_a {
-                &cascade_a_view
-            } else {
-                &cascade_b_view
-            };
-            let last_view = if is_top {
-                &dummy_last_view
-            } else if out_is_a {
-                &cascade_b_view
-            } else {
-                &cascade_a_view
-            };
+        let level_uniforms: Vec<_> = (0..cascade_count)
+            .map(|i| {
+                uniform(
+                    "RC Cascade Pass Uniform",
+                    bytemuck::bytes_of(&CascadeUniforms {
+                        cascade_index: i as f32,
+                        cascade_count: cascade_count as f32,
+                        base_ray_count,
+                        base_pixels_between_probes,
+                        cascade_interval: 1.0,
+                        ray_interval: 1.0,
+                        _pad2: 0.0,
+                        is_top_cascade: if i == cascade_count - 1 { 1.0 } else { 0.0 },
+                        scene_size: [scene_w as f32, scene_h as f32],
+                        _pad0: 0.0,
+                        _pad1: 0.0,
+                    }),
+                )
+            })
+            .collect();
+        // The final iteration is k = cascade_count-1 (i = 0); its parity says
+        // which of the two textures holds the finished cascade-0 result, which
+        // is the one the solve owns.
+        let ends_in_a = (cascade_count - 1) % 2 == 0;
 
-            let buf = uniform(
-                "RC Cascade Pass Uniform",
-                bytemuck::bytes_of(&CascadeUniforms {
-                    cascade_index: i as f32,
-                    cascade_count: cascade_count as f32,
-                    base_ray_count,
-                    base_pixels_between_probes,
-                    cascade_interval: 1.0,
-                    ray_interval: 1.0,
-                    _pad2: 0.0,
-                    is_top_cascade: if is_top { 1.0 } else { 0.0 },
-                    scene_size: [scene_w as f32, scene_h as f32],
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                }),
-            );
-
-            cascade_bind_groups[i as usize] =
-                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("RC Cascade BG"),
-                    layout: &layouts.cascade,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&scene_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&dist_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(last_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(&layouts.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(out_view),
-                        },
-                    ],
-                }));
-        }
-        let cascade_bind_groups: Vec<wgpu::BindGroup> =
-            cascade_bind_groups.into_iter().flatten().collect();
-
-        // Final iteration is k = cascade_count-1 (i = 0); its output parity
-        // tells us which physical texture holds the finished cascade-0
-        // result.
-        let radiance_view = if (cascade_count - 1) % 2 == 0 {
-            cascade_a_view
-        } else {
-            cascade_b_view
-        };
+        let solves = solved
+            .into_iter()
+            .zip(scene_views)
+            .map(|(layer, scene_view)| {
+                let result_view = view("RC Cascade Result");
+                let (a_view, b_view) = if ends_in_a {
+                    (&result_view, &scratch_view)
+                } else {
+                    (&scratch_view, &result_view)
+                };
+                let cascade_bind_groups = (0..cascade_count)
+                    .map(|i| {
+                        let k = cascade_count - 1 - i;
+                        let out_is_a = k % 2 == 0;
+                        let out_view = if out_is_a { a_view } else { b_view };
+                        let last_view = if i == cascade_count - 1 {
+                            &dummy_last_view
+                        } else if out_is_a {
+                            b_view
+                        } else {
+                            a_view
+                        };
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("RC Cascade BG"),
+                            layout: &layouts.cascade,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: level_uniforms[i as usize].as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(&dist_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(last_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::Sampler(&layouts.sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: wgpu::BindingResource::TextureView(out_view),
+                                },
+                            ],
+                        })
+                    })
+                    .collect();
+                Solve {
+                    layer,
+                    scene_view,
+                    cascade_bind_groups,
+                    radiance_view: result_view,
+                }
+            })
+            .collect();
 
         Self {
             scene_w,
             scene_h,
             cascade_count,
-            scene_view,
+            layers,
             seed_bind_group,
             jfa_step_bind_groups,
             dist_bind_group,
-            cascade_bind_groups,
-            radiance_view,
+            solves,
         }
     }
 }
@@ -630,8 +714,8 @@ impl RadianceCascades2DPass {
     /// within each `u32`) — bit set means "opaque, blocks light". Caller
     /// owns and updates it (e.g. `queue.write_buffer` when a tile is mined
     /// or placed); this pass only reads it. `emitters_buf` is an array of
-    /// `{pos: vec2<f32>, radius: f32, r,g,b: f32, source: f32}` records (32
-    /// bytes each), sized for at least `config.max_emitters` — set the live
+    /// `{pos: vec2<f32>, radius: f32, r,g,b: f32, source: f32, excluded:
+    /// u32}` records (`excluded`: the light layers left dark; 32 bytes each), sized for at least `config.max_emitters` — set the live
     /// count via [`Self::set_emitter_count`].
     pub fn new(
         device: &wgpu::Device,
@@ -696,11 +780,13 @@ impl RadianceCascades2DPass {
                 cache: None,
             },
         );
-        let scene_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RC Scene Uniforms"),
-            size: std::mem::size_of::<SceneUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let scene_uniform_bufs = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RC Scene Uniforms"),
+                size: std::mem::size_of::<SceneUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         // ── Jump-flood seed + step ──────────────────────────────────────
         let jfa_shader = helio_core::shader::module(
@@ -837,19 +923,11 @@ impl RadianceCascades2DPass {
             scene_h,
             config.base_ray_count,
             config.base_pixels_between_probes,
+            1,
         );
-        let scene_bind_group = scene_bind_group(
-            device,
-            &layouts.scene,
-            &scene_uniform_buf,
-            &occupancy_buf,
-            &emitters_buf,
-            &targets.scene_view,
-            &occluders_buf,
-        );
-        let output = Arc::new(Mutex::new((targets.radiance_view.clone(), 0)));
+        let output = Arc::new(Mutex::new((targets.radiance(), 0)));
 
-        Self {
+        let mut pass = Self {
             base_ray_count: config.base_ray_count,
             base_pixels_between_probes: config.base_pixels_between_probes,
             output_share: config.output_share,
@@ -863,9 +941,13 @@ impl RadianceCascades2DPass {
             view_half_extent: [scene_w as f32 * 0.5, scene_h as f32 * 0.5],
             emitter_count: 0,
             dirty: true,
-            scene_uniform_buf,
+            scene_uniform_bufs,
             scene_pipeline,
-            scene_bind_group,
+            scene_bind_groups: Vec::new(),
+            row_emitters: None,
+            row_occluders: None,
+            layer_rows: None,
+            wanted_layers: 1,
             occupancy_buf,
             emitters_buf,
             occluders_buf,
@@ -880,6 +962,52 @@ impl RadianceCascades2DPass {
             step_pipeline,
             dist_pipeline,
             cascade_pipeline,
+        };
+        pass.bind_scenes(device);
+        pass
+    }
+
+    /// Bind each solve's scene build over the scene rows' buffers, or the
+    /// caller's while no rows are published.
+    fn bind_scenes(&mut self, device: &wgpu::Device) {
+        self.scene_bind_groups = self
+            .targets
+            .solves
+            .iter()
+            .map(|solve| {
+                scene_bind_group(
+                    device,
+                    &self.layouts.scene,
+                    &self.scene_uniform_bufs[solve.layer as usize],
+                    &self.occupancy_buf,
+                    self.row_emitters.as_ref().unwrap_or(&self.emitters_buf),
+                    &solve.scene_view,
+                    self.row_occluders.as_ref().unwrap_or(&self.occluders_buf),
+                )
+            })
+            .collect();
+    }
+
+    /// Replace the scene-sized textures and everything bound over them.
+    fn rebuild(&mut self, device: &wgpu::Device, scene_w: u32, scene_h: u32, layers: u32) {
+        self.targets = Targets::new(
+            device,
+            &self.layouts,
+            scene_w,
+            scene_h,
+            self.base_ray_count,
+            self.base_pixels_between_probes,
+            layers,
+        );
+        // Back to the caller's buffers: `prepare` binds the scene rows again.
+        self.row_emitters = None;
+        self.row_occluders = None;
+        self.bound = BoundRows::default();
+        self.bind_scenes(device);
+        self.dirty = true;
+        if let Ok(mut output) = self.output.lock() {
+            output.0 = self.targets.radiance();
+            output.1 += 1;
         }
     }
 
@@ -899,8 +1027,30 @@ impl RadianceCascades2DPass {
     /// emitter rows are live (`is_member`).
     pub fn with_rows(mut self, rows: SceneRows) -> Self {
         self.rows = Some(rows);
-        self.rows_list = Box::leak(Box::new([rows.emitters, rows.occluders, rows.environment]));
+        self.list_rows();
         self
+    }
+
+    /// Solve a light layer on its own while its lights can differ from layer
+    /// 0's ([`LayerRows`]). Without it every sprite is lit by layer 0's lights.
+    pub fn with_light_layers(mut self, rows: LayerRows) -> Self {
+        self.layer_rows = Some(rows);
+        self.list_rows();
+        self
+    }
+
+    /// The scene rows read, as the slice [`RenderPass::scene_buffers`] gives.
+    fn list_rows(&mut self) {
+        let mut keys = Vec::new();
+        if let Some(rows) = self.rows {
+            keys.extend([rows.emitters, rows.occluders, rows.environment]);
+        }
+        if let Some(rows) = self.layer_rows {
+            keys.extend(rows.users);
+            keys.extend(rows.excluders);
+        }
+        // One small slice per pass built, for the graph's lifetime.
+        self.rows_list = Box::leak(keys.into_boxed_slice());
     }
 
     /// Cover the region the frame's orthographic camera shows, every frame.
@@ -916,9 +1066,9 @@ impl RadianceCascades2DPass {
     }
 
     /// The finished cascade-0 radiance texture, for
-    /// [`RadianceCascadesCompositePass::new`].
+    /// [`RadianceCascadesCompositePass::new`]: layer 0's.
     pub fn radiance_view(&self) -> &wgpu::TextureView {
-        &self.targets.radiance_view
+        &self.targets.solves[0].radiance_view
     }
 
     /// The scene texture's size.
@@ -949,6 +1099,12 @@ impl RenderPass for RadianceCascades2DPass {
     /// With scene rows, a member while some emitter or environment row is
     /// live: a level with neither is not darkened.
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        if let Some(rows) = self.layer_rows {
+            // All read every frame, so the liveness answers stay current.
+            let used = rows.users.map(|key| scene.holds_rows(key));
+            let excluders = rows.excluders.map(|key| scene.holds_rows(key));
+            self.wanted_layers = solved_layers(used, excluders);
+        }
         match self.rows {
             Some(rows) => {
                 // Both are read every frame, so both liveness answers stay
@@ -969,33 +1125,14 @@ impl RenderPass for RadianceCascades2DPass {
         if (scene_w, scene_h) == (self.targets.scene_w, self.targets.scene_h) {
             return;
         }
-        self.targets = Targets::new(
-            device,
-            &self.layouts,
-            scene_w,
-            scene_h,
-            self.base_ray_count,
-            self.base_pixels_between_probes,
-        );
-        // Back to the caller's buffers: `prepare` binds the scene rows again.
-        self.scene_bind_group = scene_bind_group(
-            device,
-            &self.layouts.scene,
-            &self.scene_uniform_buf,
-            &self.occupancy_buf,
-            &self.emitters_buf,
-            &self.targets.scene_view,
-            &self.occluders_buf,
-        );
-        self.bound = BoundRows::default();
-        self.dirty = true;
-        if let Ok(mut output) = self.output.lock() {
-            output.0 = self.targets.radiance_view.clone();
-            output.1 += 1;
-        }
+        self.rebuild(device, scene_w, scene_h, self.targets.layers);
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
+        if self.wanted_layers != self.targets.layers {
+            let (w, h) = (self.targets.scene_w, self.targets.scene_h);
+            self.rebuild(ctx.device, w, h, self.wanted_layers);
+        }
         if self.follows_view {
             let (center, half) = ctx.camera_data.orthographic_xy_rect();
             if self.view_center != center || self.view_half_extent != half {
@@ -1024,17 +1161,9 @@ impl RenderPass for RadianceCascades2DPass {
                 };
                 self.emitter_count = count(emitters, self.max_emitters);
                 self.occluder_count = count(occluders, self.max_occluders);
-                let emitters_buf = emitters.map(|h| h.buffer.clone());
-                let occluders_buf = occluders.map(|h| h.buffer.clone());
-                self.scene_bind_group = scene_bind_group(
-                    ctx.device,
-                    &self.layouts.scene,
-                    &self.scene_uniform_buf,
-                    &self.occupancy_buf,
-                    emitters_buf.as_ref().unwrap_or(&self.emitters_buf),
-                    &self.targets.scene_view,
-                    occluders_buf.as_ref().unwrap_or(&self.occluders_buf),
-                );
+                self.row_emitters = emitters.map(|h| h.buffer.clone());
+                self.row_occluders = occluders.map(|h| h.buffer.clone());
+                self.bind_scenes(ctx.device);
                 self.dirty = true;
             }
         }
@@ -1049,9 +1178,16 @@ impl RenderPass for RadianceCascades2DPass {
                 occupancy_origin: self.occupancy_origin,
                 scene_size: [self.targets.scene_w as f32, self.targets.scene_h as f32],
                 occluder_count: self.occluder_count,
-                _pad: [0; 3],
+                layer_bit: 1,
+                _pad: [0; 2],
             };
-            ctx.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&u));
+            for (layer, buffer) in self.scene_uniform_bufs.iter().enumerate() {
+                let u = SceneUniforms {
+                    layer_bit: 1 << layer,
+                    ..u
+                };
+                ctx.write_buffer(buffer, 0, bytemuck::bytes_of(&u));
+            }
         }
         Ok(())
     }
@@ -1061,13 +1197,13 @@ impl RenderPass for RadianceCascades2DPass {
         let wg_x = dispatch_count(self.targets.scene_w);
         let wg_y = dispatch_count(self.targets.scene_h);
 
-        {
+        for bind_group in &self.scene_bind_groups {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("RC Scene Build"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.scene_pipeline);
-            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         {
@@ -1097,14 +1233,16 @@ impl RenderPass for RadianceCascades2DPass {
             pass.set_bind_group(0, &self.targets.dist_bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        for i in (0..self.targets.cascade_count).rev() {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("RC Cascade"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.cascade_pipeline);
-            pass.set_bind_group(0, &self.targets.cascade_bind_groups[i as usize], &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        for solve in &self.targets.solves {
+            for i in (0..self.targets.cascade_count).rev() {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("RC Cascade"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.cascade_pipeline);
+                pass.set_bind_group(0, &solve.cascade_bind_groups[i as usize], &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
         }
 
         Ok(())
@@ -1120,9 +1258,15 @@ pub struct RadianceCascadesCompositePass {
     pipeline: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    /// The same composite through the canvas lit mask, while a frame has one.
+    masked_pipeline: wgpu::RenderPipeline,
+    masked_layout: wgpu::BindGroupLayout,
+    /// Built over the mask view it names.
+    masked_bind_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    radiance: wgpu::TextureView,
+    /// Each light layer's radiance.
+    radiance: [wgpu::TextureView; LIGHT_LAYERS],
     /// The cascades' radiance after a resize, and the last one bound.
     source: Option<(SharedRadiance, u64)>,
     /// One zero record: no environment, the constants apply.
@@ -1153,23 +1297,32 @@ impl RadianceCascadesCompositePass {
             "RC Composite Shader",
             helio_core::include_wgsl!("../shaders/rc_composite.wgsl"),
         );
+        let base_entries = [
+            uniform_entry_vis(0, wgpu::ShaderStages::VERTEX),
+            sampled_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
+            sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ];
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("RC Composite BGL"),
-            entries: &[
-                uniform_entry_vis(0, wgpu::ShaderStages::VERTEX),
-                sampled_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
-                sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &base_entries,
+        });
+        let mut masked_entries = base_entries.to_vec();
+        masked_entries.extend(
+            [4, 5, 6].map(|binding| sampled_tex_entry(binding, wgpu::ShaderStages::FRAGMENT)),
+        );
+        let masked_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("RC Composite Masked BGL"),
+            entries: &masked_entries,
         });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("RC Composite Uniforms"),
@@ -1198,70 +1351,79 @@ impl RadianceCascadesCompositePass {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let radiance = radiance_view.clone();
+        let radiance: [wgpu::TextureView; LIGHT_LAYERS] =
+            std::array::from_fn(|_| radiance_view.clone());
         let bind_group = composite_bind_group(
             device,
             &bgl,
             &uniform_buf,
-            &radiance,
+            &radiance[0],
             &sampler,
             &no_environment,
         );
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("RC Composite PL"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = helio_core::shader::create_render_pipeline(
-            &device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("RC Composite Pipeline"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
+        let make_pipeline = |label: &str, layout: &wgpu::BindGroupLayout, entry: &str| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("RC Composite PL"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            helio_core::shader::create_render_pipeline(
+                &device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: surface_format,
+                            // Multiply blend against the existing target contents —
+                            // no framebuffer texture read needed.
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Dst,
+                                    dst_factor: wgpu::BlendFactor::Zero,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::Zero,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        // Multiply blend against the existing target contents —
-                        // no framebuffer texture read needed.
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Dst,
-                                dst_factor: wgpu::BlendFactor::Zero,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::Zero,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            },
-        );
+            )
+        };
+        let pipeline = make_pipeline("RC Composite Pipeline", &bgl, "fs_main");
+        let masked_pipeline =
+            make_pipeline("RC Composite Masked Pipeline", &masked_layout, "fs_masked");
 
         Self {
             pipeline,
             bind_layout: bgl,
             bind_group,
+            masked_pipeline,
+            masked_layout,
+            masked_bind_group: None,
             uniforms: uniform_buf,
             sampler,
             radiance,
@@ -1301,10 +1463,55 @@ impl RadianceCascadesCompositePass {
             device,
             &self.bind_layout,
             &self.uniforms,
-            &self.radiance,
+            &self.radiance[0],
             &self.sampler,
             self.environment.as_ref().unwrap_or(&self.no_environment),
         );
+        self.masked_bind_group = None;
+    }
+
+    /// The masked bind group over `mask`, the frame's lit mask.
+    fn bind_masked(&mut self, device: &wgpu::Device, mask: &wgpu::TextureView) {
+        if self
+            .masked_bind_group
+            .as_ref()
+            .is_some_and(|(bound, _)| bound == mask)
+        {
+            return;
+        }
+        let textures = [(4, &self.radiance[1]), (5, &self.radiance[2]), (6, mask)];
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&self.radiance[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: self
+                    .environment
+                    .as_ref()
+                    .unwrap_or(&self.no_environment)
+                    .as_entire_binding(),
+            },
+        ];
+        entries.extend(textures.map(|(binding, view)| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        }));
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("RC Composite Masked BG"),
+            layout: &self.masked_layout,
+            entries: &entries,
+        });
+        self.masked_bind_group = Some((mask.clone(), group));
     }
 }
 
@@ -1343,6 +1550,11 @@ fn composite_bind_group(
 impl RenderPass for RadianceCascadesCompositePass {
     fn name(&self) -> &'static str {
         "RadianceCascadesComposite"
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        // Only a frame with unlit or layered draws has it.
+        builder.read_optional(LIT_MASK);
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
@@ -1421,11 +1633,24 @@ impl RenderPass for RadianceCascadesCompositePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
+        let mask = ctx.registry.texture_binding(LIT_MASK);
+        if let Some(mask) = mask {
+            self.bind_masked(ctx.device, mask);
+        }
+        let masked = mask.and(self.masked_bind_group.as_ref());
         let Some(mut rp) = ctx.render_cmds() else {
             return Ok(());
         };
-        rp.set_pipeline(&self.pipeline);
-        rp.set_bind_group(0, &self.bind_group, &[]);
+        match masked {
+            Some((_, group)) => {
+                rp.set_pipeline(&self.masked_pipeline);
+                rp.set_bind_group(0, group, &[]);
+            }
+            None => {
+                rp.set_pipeline(&self.pipeline);
+                rp.set_bind_group(0, &self.bind_group, &[]);
+            }
+        }
         rp.draw(0..3, 0..1);
         Ok(())
     }
