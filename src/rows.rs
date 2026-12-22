@@ -15,6 +15,9 @@ pub const OCCLUDERS: &str = "occluder2d_shapes";
 pub const ENVIRONMENTS: &str = "light2d_environment";
 /// Environments read at once; a level holds one, or a few chosen by priority.
 pub const MAX_ENVIRONMENTS: u32 = 16;
+/// Lights and occluder shapes the cascades read, packed into the leading rows.
+pub const MAX_LIGHTS: u32 = 64;
+pub const MAX_OCCLUDERS: u32 = 64;
 
 const ROW_BYTES: u64 = 32;
 /// The radius word of an emitter and the half width of a shape: zero turns the
@@ -31,10 +34,13 @@ const ON_WORD: u32 = 0;
 
 /// The lights', occluders' and environments' row join.
 pub fn scene_rows(device: &wgpu::Device, keys: RowJoinKeys) -> RowJoin {
-    let table = |label, key, source, placement| {
+    // Packed: a source row is keyed by its component instance's entity, so a
+    // light on any later entity would sit past the rows the cascades read.
+    let table = |label, key, source, placement, capacity| {
         RowTable::new(label, key, source, ROW_BYTES, 8, GATE_HIDDEN)
             .placed_by(placement)
             .gated_on(SIZE_WORD)
+            .packed(capacity)
     };
     RowJoin::new(
         device,
@@ -46,12 +52,14 @@ pub fn scene_rows(device: &wgpu::Device, keys: RowJoinKeys) -> RowJoin {
                 BufferKey::of(EMITTERS),
                 BufferKey::of(LIGHT_SOURCES_BUFFER),
                 LIGHT_PLACEMENT,
+                MAX_LIGHTS,
             ),
             table(
                 "Occluder 2D Rows",
                 BufferKey::of(OCCLUDERS),
                 BufferKey::of(OCCLUDER_SOURCES_BUFFER),
                 OCCLUDER_PLACEMENT,
+                MAX_OCCLUDERS,
             ),
             RowTable::new(
                 "Light 2D Environment Rows",

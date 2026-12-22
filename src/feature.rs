@@ -8,7 +8,7 @@ use helio_pass_radiance_cascades_2d::{
     RadianceCascadesConfig, SceneRows,
 };
 
-use crate::rows::{EMITTERS, ENVIRONMENTS, OCCLUDERS};
+use crate::rows::{EMITTERS, ENVIRONMENTS, MAX_LIGHTS, MAX_OCCLUDERS, OCCLUDERS};
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
 /// sprites (order 0), only while a light or an environment is in the scene.
@@ -58,6 +58,8 @@ impl Feature for Light2DFeature {
                             scene_width,
                             scene_height,
                             output_share: Some(settings.resolution),
+                            max_emitters: MAX_LIGHTS,
+                            max_occluders: MAX_OCCLUDERS,
                             ..Default::default()
                         },
                         storage("Light2D no occupancy"),
