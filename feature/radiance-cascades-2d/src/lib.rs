@@ -126,6 +126,9 @@ struct SceneUniforms {
 pub struct SceneRows {
     pub emitters: &'static str,
     pub occluders: &'static str,
+    /// The level's lighting environments, which also keep the pass running in
+    /// a scene with no light (`RadianceCascadesCompositePass`).
+    pub environment: &'static str,
 }
 
 /// The scene rows' buffers this pass has bound, by handle epoch.
@@ -819,7 +822,7 @@ impl RadianceCascades2DPass {
     /// emitter rows are live (`is_member`).
     pub fn with_rows(mut self, rows: SceneRows) -> Self {
         self.rows = Some(rows);
-        self.rows_list = Box::leak(Box::new([rows.emitters, rows.occluders]));
+        self.rows_list = Box::leak(Box::new([rows.emitters, rows.occluders, rows.environment]));
         self
     }
 
@@ -861,11 +864,17 @@ impl RenderPass for RadianceCascades2DPass {
         self.rows_list
     }
 
-    /// With scene rows, a member while some emitter row is live: a level with
-    /// no light is not darkened.
+    /// With scene rows, a member while some emitter or environment row is
+    /// live: a level with neither is not darkened.
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
         match self.rows {
-            Some(rows) => scene.holds_rows(rows.emitters),
+            Some(rows) => {
+                // Both are read every frame, so both liveness answers stay
+                // current.
+                let lit = scene.holds_rows(rows.emitters);
+                let moody = scene.holds_rows(rows.environment);
+                lit || moody
+            }
             None => true,
         }
     }
@@ -1011,12 +1020,25 @@ impl RenderPass for RadianceCascades2DPass {
     }
 }
 
+/// Bytes of one `Environment` record (`rc_composite.wgsl`).
+const ENVIRONMENT_BYTES: u64 = 32;
+
 /// Render pass: composites [`RadianceCascades2DPass`]'s finished radiance
 /// texture over whatever's already in the target via a multiply blend.
 pub struct RadianceCascadesCompositePass {
     pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
-    /// Draw only while these scene rows are live (the paired cascades' emitters).
+    uniforms: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    radiance: wgpu::TextureView,
+    /// One zero record: no environment, the constants apply.
+    no_environment: wgpu::Buffer,
+    /// The environment rows bound, by handle epoch.
+    bound_environment: Option<u64>,
+    environment: Option<wgpu::Buffer>,
+    environment_rows: Option<&'static str>,
+    /// Draw only while these scene rows (or the environment's) are live.
     member_rows: Option<&'static str>,
 }
 
@@ -1041,9 +1063,19 @@ impl RadianceCascadesCompositePass {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("RC Composite BGL"),
             entries: &[
-                uniform_entry_vis(0, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry_vis(0, wgpu::ShaderStages::VERTEX),
                 sampled_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
                 sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1067,24 +1099,21 @@ impl RadianceCascadesCompositePass {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RC Composite BG"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(radiance_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let no_environment = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RC No Environment"),
+            size: ENVIRONMENT_BYTES,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
         });
+        let radiance = radiance_view.clone();
+        let bind_group = composite_bind_group(
+            device,
+            &bgl,
+            &uniform_buf,
+            &radiance,
+            &sampler,
+            &no_environment,
+        );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("RC Composite PL"),
             bind_group_layouts: &[Some(&bgl)],
@@ -1138,7 +1167,15 @@ impl RadianceCascadesCompositePass {
 
         Self {
             pipeline,
+            bind_layout: bgl,
             bind_group,
+            uniforms: uniform_buf,
+            sampler,
+            radiance,
+            no_environment,
+            bound_environment: None,
+            environment: None,
+            environment_rows: None,
             member_rows: None,
         }
     }
@@ -1149,6 +1186,58 @@ impl RadianceCascadesCompositePass {
         self.member_rows = Some(emitters);
         self
     }
+
+    /// Take the ambient and exposure from the scene's environment rows
+    /// (`rc_composite.wgsl`'s `Environment`): the highest priority in use
+    /// wins, else the values given to [`Self::new`]. A live environment also
+    /// keeps the pass drawing in a scene with no light.
+    pub fn with_environment_rows(mut self, rows: &'static str) -> Self {
+        self.environment_rows = Some(rows);
+        self
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.bind_group = composite_bind_group(
+            device,
+            &self.bind_layout,
+            &self.uniforms,
+            &self.radiance,
+            &self.sampler,
+            self.environment.as_ref().unwrap_or(&self.no_environment),
+        );
+    }
+}
+
+fn composite_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    radiance: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    environment: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("RC Composite BG"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(radiance),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: environment.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 impl RenderPass for RadianceCascadesCompositePass {
@@ -1160,14 +1249,18 @@ impl RenderPass for RadianceCascadesCompositePass {
         let Some(rows) = self.member_rows else {
             return true;
         };
-        let member = scene.holds_rows(rows);
+        let lit = scene.holds_rows(rows);
+        let moody = self
+            .environment_rows
+            .is_some_and(|rows| scene.holds_rows(rows));
+        let member = lit || moody;
         // Logged on a change only: why a 2D world is lit or not.
         static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
         if LAST.swap(member as u8, std::sync::atomic::Ordering::Relaxed) != member as u8 {
             let present = scene
                 .scene_buffers()
                 .is_some_and(|buffers| buffers.get(helio_core::BufferKey::of(rows)).is_some());
-            log::info!("2D lighting: emitter rows `{rows}` buffer present: {present}, live: {member}");
+            log::info!("2D lighting: emitter rows `{rows}` buffer present: {present}, live: {lit}, environment: {moody}");
         }
         member
     }
@@ -1199,7 +1292,18 @@ impl RenderPass for RadianceCascadesCompositePass {
         })
     }
 
-    fn prepare(&mut self, _ctx: &PrepareContext) -> Result<()> {
+    fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
+        if let Some(rows) = self.environment_rows {
+            let handle = ctx
+                .scene_buffers
+                .get(pulsar_scenedb::gpu::BufferKey::of(rows));
+            let epoch = handle.map(|h| h.epoch);
+            if epoch != self.bound_environment {
+                self.bound_environment = epoch;
+                self.environment = handle.map(|h| h.buffer.clone());
+                self.rebind(ctx.device);
+            }
+        }
         Ok(())
     }
 

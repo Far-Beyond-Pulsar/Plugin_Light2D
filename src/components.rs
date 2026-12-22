@@ -13,11 +13,14 @@ use serde::{Deserialize, Serialize};
 
 pub const LIGHT_2D_CLASS_NAME: &str = "Light2DComponent";
 pub const OCCLUDER_2D_CLASS_NAME: &str = "Occluder2DComponent";
+pub const LIGHT_2D_ENVIRONMENT_CLASS_NAME: &str = "Light2DEnvironmentComponent";
 
 /// Where the lights' source rows live.
 pub const LIGHT_SOURCES_BUFFER: &str = "light2d_sources";
 /// Where the occluders' source rows live.
 pub const OCCLUDER_SOURCES_BUFFER: &str = "occluder2d_sources";
+/// Where the environments' source rows live.
+pub const ENVIRONMENT_SOURCES_BUFFER: &str = "light2d_environment_sources";
 
 /// A point light of a 2D world: it lights the sprites around its object and
 /// bounces off nothing but the occluders it meets.
@@ -145,6 +148,101 @@ impl Occluder2DComponent {
 #[world_component]
 impl Light2DComponent {}
 
+/// A level's own lighting mood: the light an unlit corner keeps and how
+/// strongly the lights add to it. While none is in a level, the project's
+/// `2D Lighting` settings apply. Of several, the highest `priority` wins (a tie
+/// keeps the one in the earliest row).
+///
+/// An environment also lights a level that has no light: the ambient darkens
+/// (or tints) it.
+#[engine_class(category = "Lighting 2D", clone, debug, serialize, deserialize)]
+#[category("Environment", category_color = "#8B9CF4")]
+#[serde(default)]
+pub struct Light2DEnvironmentComponent {
+    #[property(category = "Environment")]
+    pub enabled: bool,
+    /// Linear RGB of the light an unlit corner keeps.
+    #[property(min = 0.0, max = 1.0, step = 0.01, category = "Environment")]
+    pub ambient: [f32; 3],
+    /// How strongly the lights add to the ambient light.
+    #[property(min = 0.0, max = 32.0, step = 0.1, category = "Environment")]
+    pub exposure: f32,
+    /// Which environment applies when a level holds several.
+    #[property(min = -1000, max = 1000, category = "Environment")]
+    pub priority: i32,
+}
+
+impl Default for Light2DEnvironmentComponent {
+    fn default() -> Self {
+        let project = crate::Light2DSettings::default();
+        Self {
+            enabled: true,
+            ambient: project.ambient,
+            exposure: project.exposure,
+            priority: 0,
+        }
+    }
+}
+
+impl Light2DEnvironmentComponent {
+    /// The row the composite reads. All zero (unused) while disabled.
+    pub fn to_row(&self) -> Light2DEnvironmentSourceRow {
+        if !self.enabled {
+            return Light2DEnvironmentSourceRow::default();
+        }
+        let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        Light2DEnvironmentSourceRow {
+            environment: [
+                1,
+                self.priority as u32,
+                finite(self.ambient[0]).to_bits(),
+                finite(self.ambient[1]).to_bits(),
+                finite(self.ambient[2]).to_bits(),
+                finite(self.exposure).to_bits(),
+                0,
+                0,
+            ],
+        }
+    }
+}
+
+#[world_component]
+impl Light2DEnvironmentComponent {}
+
+/// An environment's source row: the composite's `Environment` (in use,
+/// priority, ambient, exposure).
+#[derive(SceneStore, bytemuck::Pod, bytemuck::Zeroable, Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+#[gpu(layout = packed, buffer = "light2d_environment_sources")]
+pub struct Light2DEnvironmentSourceRow {
+    /// In use (1), priority (i32), ambient RGB, exposure and padding.
+    #[gpu]
+    pub environment: [u32; 8],
+}
+
+fn environment_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
+    // SAFETY: as `light_dispatch`, for `Light2DEnvironmentComponent`.
+    let environment = unsafe { &*(data as *const Light2DEnvironmentComponent) };
+    pulsar_scenedb::gpu::write_derived_row(mirror, row, &environment.to_row(), is_new_insert);
+}
+
+fn environment_clear(mirror: &GpuMirrorHandle, row: u32) {
+    pulsar_scenedb::gpu::clear_derived_row::<Light2DEnvironmentSourceRow>(mirror, row);
+}
+
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuMirrorRegistration {
+        component_id: pulsar_scenedb::component_id::<Light2DEnvironmentComponent>,
+        dispatch: environment_dispatch,
+    }
+}
+pulsar_scenedb::pulsar_reflection::inventory::submit! {
+    pulsar_scenedb::gpu::GpuClearRegistration {
+        component_id: pulsar_scenedb::component_id::<Light2DEnvironmentComponent>,
+        clear: environment_clear,
+    }
+}
+
 /// Half the thickness of a 2D object's pick box in Z, world units.
 const SLAB: f32 = 0.05;
 
@@ -266,6 +364,7 @@ pulsar_scenedb::pulsar_reflection::inventory::submit! {
 pub fn register_columns(store: &mut SceneGpuStore, device: &std::sync::Arc<wgpu::Device>) {
     Light2DSourceRow::register_gpu_columns_growable(store, 64, device);
     Occluder2DSourceRow::register_gpu_columns_growable(store, 64, device);
+    Light2DEnvironmentSourceRow::register_gpu_columns_growable(store, 16, device);
 }
 
 #[cfg(test)]
@@ -276,6 +375,7 @@ mod tests {
     fn rows_are_the_cascades_records() {
         assert_eq!(std::mem::size_of::<Light2DSourceRow>(), 32);
         assert_eq!(std::mem::size_of::<Occluder2DSourceRow>(), 32);
+        assert_eq!(std::mem::size_of::<Light2DEnvironmentSourceRow>(), 32);
     }
 
     #[test]
@@ -300,6 +400,31 @@ mod tests {
         assert_eq!(flat.to_row(), Occluder2DSourceRow::default());
         let gone = Occluder2DComponent { enabled: false, ..Default::default() };
         assert_eq!(gone.to_row(), Occluder2DSourceRow::default());
+    }
+
+    #[test]
+    fn an_environment_row_holds_the_level_values_and_a_disabled_one_is_zero() {
+        let environment = Light2DEnvironmentComponent {
+            ambient: [0.1, 0.2, 0.3],
+            exposure: 2.0,
+            priority: -3,
+            ..Default::default()
+        };
+        let row = environment.to_row().environment;
+        assert_eq!(row[0], 1);
+        assert_eq!(row[1] as i32, -3);
+        assert_eq!([row[2], row[3], row[4]].map(f32::from_bits), [0.1, 0.2, 0.3]);
+        assert_eq!(f32::from_bits(row[5]), 2.0);
+        let off = Light2DEnvironmentComponent { enabled: false, ..environment };
+        assert_eq!(off.to_row(), Light2DEnvironmentSourceRow::default());
+    }
+
+    #[test]
+    fn a_new_environment_looks_like_the_project_default() {
+        let environment = Light2DEnvironmentComponent::default();
+        let project = crate::Light2DSettings::default();
+        assert_eq!(environment.ambient, project.ambient);
+        assert_eq!(environment.exposure, project.exposure);
     }
 
     #[test]

@@ -7,11 +7,10 @@ use helio_pass_radiance_cascades_2d::{
     RadianceCascades2DPass, RadianceCascadesCompositePass, RadianceCascadesConfig, SceneRows,
 };
 
-use crate::rows::{EMITTERS, OCCLUDERS};
-
+use crate::rows::{EMITTERS, ENVIRONMENTS, OCCLUDERS};
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
-/// sprites (order 0), only while a light is in the scene.
+/// sprites (order 0), only while a light or an environment is in the scene.
 pub struct Light2DFeature;
 
 impl Feature for Light2DFeature {
@@ -22,12 +21,13 @@ impl Feature for Light2DFeature {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(crate::EMITTER_ROWS);
         registrar.consumes(crate::OCCLUDER_ROWS);
+        registrar.consumes(crate::ENVIRONMENT_ROWS);
         registrar.node(
             pass_node(
                 "light2d_world",
                 "Canvas: 2D Lighting",
                 "Passes: Output",
-                "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light is left unlit.",
+                "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light and no 2D lighting environment is left unlit.",
                 |build| {
                     let settings = build
                         .env
@@ -61,6 +61,7 @@ impl Feature for Light2DFeature {
                     .with_rows(SceneRows {
                         emitters: EMITTERS,
                         occluders: OCCLUDERS,
+                        environment: ENVIRONMENTS,
                     })
                     .follow_frame_view();
                     let composite = RadianceCascadesCompositePass::new(
@@ -71,7 +72,8 @@ impl Feature for Light2DFeature {
                         settings.ambient,
                         settings.exposure,
                     )
-                    .with_rows_membership(EMITTERS);
+                    .with_rows_membership(EMITTERS)
+                    .with_environment_rows(ENVIRONMENTS);
                     build.graph.add_pass(Box::new(cascades));
                     build.graph.add_pass(Box::new(composite));
                     Ok(())

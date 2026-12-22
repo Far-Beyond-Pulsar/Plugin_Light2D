@@ -10,13 +10,45 @@ struct CompositeUniforms {
     exposure: f32,
 }
 
+// A level's own lighting, from the scene's environment rows (32 bytes). A row
+// with `on` 0 is unused.
+struct Environment {
+    on: u32,
+    priority: i32,
+    ambient_r: f32,
+    ambient_g: f32,
+    ambient_b: f32,
+    exposure: f32,
+    _pad0: f32,
+    _pad1: f32,
+}
+
 @group(0) @binding(0) var<uniform> cu: CompositeUniforms;
 @group(0) @binding(1) var radiance_tex: texture_2d<f32>;
 @group(0) @binding(2) var radiance_sampler: sampler;
+@group(0) @binding(3) var<storage, read> environments: array<Environment>;
+
+// The ambient (`xyz`) and exposure (`w`) that apply: the environment in use
+// with the highest priority (the first on a tie), else the constants.
+fn lighting() -> vec4<f32> {
+    var chosen = vec4<f32>(cu.ambient, cu.exposure);
+    var found = false;
+    var best = 0;
+    for (var i = 0u; i < arrayLength(&environments); i = i + 1u) {
+        let e = environments[i];
+        if (e.on != 0u && (!found || e.priority > best)) {
+            found = true;
+            best = e.priority;
+            chosen = vec4<f32>(e.ambient_r, e.ambient_g, e.ambient_b, e.exposure);
+        }
+    }
+    return chosen;
+}
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) lighting: vec4<f32>,
 }
 
 @vertex
@@ -29,6 +61,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     let v = f32(idx & 2u);
     var out: VsOut;
     out.uv = vec2<f32>(u, v);
+    out.lighting = lighting();
     out.clip_pos = vec4<f32>(u * 2.0 - 1.0, 1.0 - v * 2.0, 0.0, 1.0);
     return out;
 }
@@ -36,6 +69,6 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let radiance = textureSample(radiance_tex, radiance_sampler, in.uv).rgb;
-    let lit = cu.ambient + radiance * cu.exposure;
+    let lit = in.lighting.xyz + radiance * in.lighting.w;
     return vec4<f32>(lit, 1.0);
 }
