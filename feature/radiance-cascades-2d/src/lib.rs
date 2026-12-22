@@ -630,7 +630,7 @@ impl RadianceCascades2DPass {
     /// within each `u32`) — bit set means "opaque, blocks light". Caller
     /// owns and updates it (e.g. `queue.write_buffer` when a tile is mined
     /// or placed); this pass only reads it. `emitters_buf` is an array of
-    /// `{pos: vec2<f32>, radius: f32, r,g,b: f32, _pad: f32}` records (32
+    /// `{pos: vec2<f32>, radius: f32, r,g,b: f32, source: f32}` records (32
     /// bytes each), sized for at least `config.max_emitters` — set the live
     /// count via [`Self::set_emitter_count`].
     pub fn new(

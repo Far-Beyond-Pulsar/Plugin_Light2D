@@ -38,6 +38,12 @@ pub struct Light2DComponent {
     /// Where the light fades to nothing, world units.
     #[property(min = 0.01, max = 100000.0, step = 0.1, category = "Light")]
     pub radius: f32,
+    /// Radius of the glowing disc the light shines from, world units: the
+    /// disc casts shadows, softer the larger it is, and grows brighter with
+    /// its size. 0 (the default) has no disc: the light reaches the world only
+    /// through the occluders it falls on.
+    #[property(min = 0.0, max = 1000.0, step = 0.05, category = "Light")]
+    pub source_radius: f32,
 }
 
 impl Default for Light2DComponent {
@@ -47,6 +53,7 @@ impl Default for Light2DComponent {
             color: [1.0, 0.85, 0.6],
             intensity: 1.0,
             radius: 8.0,
+            source_radius: 0.0,
         }
     }
 }
@@ -60,6 +67,11 @@ impl Light2DComponent {
             return Light2DSourceRow::default();
         }
         let scale = self.intensity.max(0.0);
+        let source = if self.source_radius.is_finite() {
+            self.source_radius.max(0.0)
+        } else {
+            0.0
+        };
         Light2DSourceRow {
             emitter: [
                 0.0,
@@ -68,7 +80,7 @@ impl Light2DComponent {
                 self.color[0] * scale,
                 self.color[1] * scale,
                 self.color[2] * scale,
-                0.0,
+                source,
                 0.0,
             ]
             .map(f32::to_bits),
@@ -298,7 +310,7 @@ impl Occluder2DComponent {}
 #[repr(C)]
 #[gpu(layout = packed, buffer = "light2d_sources")]
 pub struct Light2DSourceRow {
-    /// Centre, radius, colour and padding (floats, as bits).
+    /// Centre, radius, colour, source radius and padding (floats, as bits).
     #[gpu]
     pub emitter: [u32; 8],
 }
@@ -390,6 +402,15 @@ mod tests {
         let floats = row.emitter.map(f32::from_bits);
         assert_eq!(floats[2], 4.0);
         assert_eq!(&floats[3..6], &[2.0, 1.0, 0.0]);
+        assert_eq!(floats[6], 0.0);
+    }
+
+    #[test]
+    fn a_light_row_carries_its_source_radius() {
+        let row = Light2DComponent { source_radius: 0.75, ..Default::default() }.to_row();
+        assert_eq!(f32::from_bits(row.emitter[6]), 0.75);
+        let bad = Light2DComponent { source_radius: -1.0, ..Default::default() }.to_row();
+        assert_eq!(f32::from_bits(bad.emitter[6]), 0.0);
     }
 
     #[test]

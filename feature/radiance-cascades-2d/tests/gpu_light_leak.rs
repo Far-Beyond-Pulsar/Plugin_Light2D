@@ -24,7 +24,8 @@ struct GpuEmitter {
     pos: [f32; 2],
     radius: f32,
     rgb: [f32; 3],
-    _pad: [f32; 2],
+    source: f32,
+    _pad: f32,
 }
 
 struct Input {
@@ -150,6 +151,11 @@ fn all_near(map: &[bool], x: u32, y: u32, radius: i32, value: bool) -> bool {
 
 /// Renders `scene` and returns cascade-0 radiance luminance per texel.
 async fn render(scene: &Scene) -> Option<Vec<f32>> {
+    render_with(scene, 0.0).await
+}
+
+/// As [`render`], the emitter having a glowing disc of `source` texels.
+async fn render_with(scene: &Scene, source: f32) -> Option<Vec<f32>> {
     let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
     let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
         eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: radiance cascades light leak");
@@ -180,7 +186,8 @@ async fn render(scene: &Scene) -> Option<Vec<f32>> {
         pos: [(x0 + x1) as f32 * 0.5, H as f32 - (y0 + y1) as f32 * 0.5],
         radius: 16.0,
         rgb: [4.0; 3],
-        _pad: [0.0; 2],
+        source,
+        _pad: 0.0,
     };
     let occupancy_buf = Arc::new(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -421,4 +428,21 @@ fn open_space_falls_off_without_dark_bands() {
             );
         }
     }
+}
+
+#[test]
+fn a_light_disc_lights_open_space_without_an_occluder() {
+    let scene = Scene {
+        occluded: vec![false; (W * H) as usize],
+        emitter_block: ([16, 56], [24, 72]),
+    };
+    let (Some(plain), Some(disc)) = (
+        pollster::block_on(render_with(&scene, 0.0)),
+        pollster::block_on(render_with(&scene, 4.0)),
+    ) else {
+        return;
+    };
+    // Twenty texels right of the light, in open space.
+    assert_eq!(at(&plain, 40, 64), 0.0, "no disc, no occluder: nothing emits");
+    assert!(at(&disc, 40, 64) > 0.0, "the disc lights open space");
 }
