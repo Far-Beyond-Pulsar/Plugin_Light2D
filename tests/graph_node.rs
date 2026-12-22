@@ -12,7 +12,7 @@ fn ids(preset: helio_presets::Preset) -> Vec<String> {
 
 #[test]
 fn the_lighting_is_in_the_2d_pipeline_and_in_no_3d_one() {
-    let world = ids(helio_presets::Preset::Sprites2D);
+    let world = ids(helio_presets::Preset::Canvas2D);
     assert!(world.iter().any(|id| id == "light2d_world"), "{world:?}");
     for preset in helio_presets::Preset::ALL {
         let nodes = ids(preset);
