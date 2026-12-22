@@ -1,14 +1,14 @@
 //! The 2D lighting's project settings, described once (as `helio_settings`
 //! describes the renderer's).
 
-use helio_settings::{number, Group, Resolved};
+use helio_settings::{choice, number, pick, Group, Resolved};
 
-/// The lighting's look: the light a corner no light reaches keeps, and how
-/// strongly the lights add to it.
+/// The lighting's look (the light a corner no light reaches keeps, and how
+/// strongly the lights add to it) and the size of its texture.
 pub static LIGHT2D: Group = Group {
     key: "light2d",
     title: "2D Lighting",
-    description: "How lit a 2D world is: its ambient light and how strongly its lights shine",
+    description: "How lit a 2D world is: its ambient light, how strongly its lights shine and how finely they are computed",
     settings: &[
         number(
             "ambient_red",
@@ -34,6 +34,20 @@ pub static LIGHT2D: Group = Group {
             0.58,
             "Blue of the light an unlit corner keeps (linear)",
         ),
+        pick(
+            "resolution",
+            "Light Texture Resolution",
+            "Quality",
+            &[
+                choice("eighth", "Eighth (each side /8)"),
+                choice("quarter", "Quarter (each side /4)"),
+                choice("half", "Half (each side /2)"),
+                choice("full", "Full"),
+            ],
+            "quarter",
+            "Size of the lighting's texture as a share of the view. Higher gives sharper shadow \
+             edges and costs more GPU time and video memory",
+        ),
         number(
             "exposure",
             "Light Strength",
@@ -52,6 +66,8 @@ pub struct Light2DSettings {
     pub ambient: [f32; 3],
     /// Multiplier of the lights' radiance.
     pub exposure: f32,
+    /// Share of the view the light texture has on each side.
+    pub resolution: f32,
 }
 
 impl Default for Light2DSettings {
@@ -71,6 +87,12 @@ impl Light2DSettings {
                 settings.number("ambient_blue") as f32,
             ],
             exposure: settings.number("exposure") as f32,
+            resolution: match settings.text("resolution") {
+                "eighth" => 0.125,
+                "half" => 0.5,
+                "full" => 1.0,
+                _ => 0.25,
+            },
         }
     }
 }
@@ -85,5 +107,6 @@ mod tests {
         assert!(defaults.ambient.iter().all(|c| (0.0..=1.0).contains(c)));
         assert!(defaults.ambient[2] > defaults.ambient[0]);
         assert!(defaults.exposure > 0.0);
+        assert_eq!(defaults.resolution, 0.25);
     }
 }

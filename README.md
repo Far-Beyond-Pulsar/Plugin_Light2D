@@ -17,7 +17,9 @@ at `plugins/vendor/light2d`; it builds only inside a Pulsar-Native checkout.
 - The node runs in the frame's Canvas slot after the sprites plugin's 2D world and only in the 2D pipeline. It is a member of a frame only while a light or a lighting environment exists, so a level with neither stays unlit.
 - **Per level**: a `Light2DEnvironmentComponent` sets the ambient light and exposure of its level (highest priority wins); without one the project's `light2d` settings apply.
 - **Requires**: nothing. It meets the sprites plugin only in the Canvas slot order.
-- Not yet built: a quality setting for the light texture, editor registrations. See `.agents/2D_PLAN.md` in Pulsar-Native.
+- - **Light texture**: a share of the view (`light2d` setting `resolution`, a quarter of each side by default, never above the view), resized with it.
+
+Not yet built: editor registrations. See `.agents/2D_PLAN.md` in Pulsar-Native.
 
 ## Building and testing
 
