@@ -22,6 +22,45 @@ target_contract = ".agents/2D_PLAN.md"
 test = "none: no named test covers this row yet (#2312)"
 status = "unverified"
 
+[[class]]
+name = "Light2DEnvironmentComponent"
+category = "Lighting 2D"
+world_registered = true
+own_gpu_columns = true
+owner = "light2d_plugin::components"
+disposition = "keep: owns a level's 2D ambient light and exposure. Its derived Light2DEnvironmentSourceRow feeds the environment join."
+target_contract = ".agents/2D_PLAN.md"
+test = "light2d_plugin::components tests (an_environment_row_holds_the_level_values_and_a_disabled_one_is_zero)"
+status = "unverified"
+
+[[schema]]
+type = "Light2DEnvironmentComponent"
+path = "light2d_plugin::components::Light2DEnvironmentComponent"
+buffers = []
+clears_on_remove = true
+releases_var_len = false
+registered = false
+writer = "light2d_plugin::components::environment_dispatch writes Light2DEnvironmentSourceRow; environment_clear zeroes the derived row"
+owner = "light2d_plugin::components"
+disposition = "keep: manual GPU mirror and clear registrations dispatch to Light2DEnvironmentSourceRow, which owns the GPU columns"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this schema lifecycle row yet (#2312)"
+status = "unverified"
+
+[[schema]]
+type = "Light2DEnvironmentSourceRow"
+path = "light2d_plugin::components::Light2DEnvironmentSourceRow"
+buffers = ["light2d_environment_sources"]
+clears_on_remove = true
+releases_var_len = false
+registered = true
+writer = "light2d_plugin::components::environment_dispatch writes the derived row; the component removal callback clears it"
+owner = "light2d_plugin::components"
+disposition = "keep: the fixed-size input to the 2D environment join (light2d_environment_sources)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers this schema lifecycle row yet (#2312)"
+status = "unverified"
+
 [[schema]]
 type = "Light2DComponent"
 path = "light2d_plugin::components::Light2DComponent"
@@ -83,7 +122,7 @@ crate = "helio-pass-radiance-cascades-2d"
 in_default_graph = false
 reads = []
 owner = "helio-presets"
-disposition = "keep: the 2D pipeline's lighting (Canvas slot, after the sprites); reads light2d_emitters and occluder2d_shapes (joined from Light2DComponent and Occluder2DComponent)"
+disposition = "keep: the 2D pipeline's lighting (Canvas slot, after the sprites); reads light2d_emitters, occluder2d_shapes and light2d_environment (joined from Light2DComponent, Occluder2DComponent and Light2DEnvironmentComponent)"
 target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
 test = "plugins/vendor/light2d/tests/graph_node.rs (the_lighting_is_in_the_2d_pipeline_and_in_no_3d_one)"
 status = "verified"
@@ -128,6 +167,26 @@ producers = ["Occluder2DSourceRow"]
 consumers = ["light2d_plugin"]
 owner = "light2d_plugin"
 disposition = "keep: Occluder2DComponent's source rows, the join input of occluder2d_shapes (.agents/2D_PLAN.md)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers the 2D rows yet (#2312)"
+status = "unverified"
+
+[[buffer]]
+key = "light2d_environment"
+producers = []
+consumers = ["light2d_plugin"]
+owner = "light2d_plugin"
+disposition = "keep: the joined level environments read by the 2D lighting composite (.agents/2D_PLAN.md)"
+target_contract = ".agents/2D_PLAN.md"
+test = "none: no named test covers the 2D rows yet (#2312)"
+status = "unverified"
+
+[[buffer]]
+key = "light2d_environment_sources"
+producers = ["Light2DEnvironmentSourceRow"]
+consumers = ["light2d_plugin"]
+owner = "light2d_plugin"
+disposition = "keep: Light2DEnvironmentComponent's source rows, the join input of light2d_environment (.agents/2D_PLAN.md)"
 target_contract = ".agents/2D_PLAN.md"
 test = "none: no named test covers the 2D rows yet (#2312)"
 status = "unverified"

@@ -23,6 +23,9 @@ pub const EMITTER_ROWS: helio_core::BufferContract<[u32; 8]> =
 /// The placed occluder shapes the cascades read.
 pub const OCCLUDER_ROWS: helio_core::BufferContract<[u32; 8]> =
     helio_core::BufferContract::new(rows::OCCLUDERS);
+/// The placed lighting environments the composite reads.
+pub const ENVIRONMENT_ROWS: helio_core::BufferContract<[u32; 8]> =
+    helio_core::BufferContract::new(rows::ENVIRONMENTS);
 
 fn derivation(
     device: &wgpu::Device,
@@ -44,6 +47,7 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
 
     p.components().class::<Light2DComponent>(ClassSpec::default());
     p.components().class::<Occluder2DComponent>(ClassSpec::default());
+    p.components().class::<Light2DEnvironmentComponent>(ClassSpec::default());
     // Picking and framing: a light by a small box, an occluder by its shape.
     p.add(
         engine_backend::subsystems::render::helio_renderer::PickRegistration {

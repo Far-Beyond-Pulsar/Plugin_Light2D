@@ -11,6 +11,9 @@
 //! — no Cargo dependency between them, just a texture view handed from one
 //! to the other at graph-construction time:
 //!
+//! The scene texture is a share of the output (`RadianceCascadesConfig::output_share`):
+//! a resize replaces it and the other scene-sized textures.
+//!
 //! - [`RadianceCascades2DPass`] (compute-only, add to the graph first): each
 //!   frame, rebuilds a small "scene" texture (RGB = emissive light sources,
 //!   A = occluder mask) from a caller-owned occupancy grid + emitter list,
@@ -47,7 +50,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use wgpu::util::DeviceExt;
 
 const WG_SIZE: u32 = 8;
 
@@ -72,6 +76,14 @@ fn jfa_passes_for(w: u32, h: u32) -> u32 {
     (w.max(h) as f32).log2().ceil() as u32 + 1
 }
 
+/// The scene texture of an `output` of this size at `share` of it on each side:
+/// at least one texel and never larger than the output.
+pub fn scene_size_for(output: [u32; 2], share: f32) -> (u32, u32) {
+    let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 1.0 };
+    let side = |size: u32| ((size as f32 * share).round() as u32).clamp(1, size.max(1));
+    (side(output[0]), side(output[1]))
+}
+
 /// Tunables for [`RadianceCascades2DPass::new`]. The scene/cascade
 /// resolution is deliberately much lower than the game's render
 /// resolution — global illumination reads as soft, low-frequency light
@@ -80,6 +92,10 @@ fn jfa_passes_for(w: u32, h: u32) -> u32 {
 pub struct RadianceCascadesConfig {
     pub scene_width: u32,
     pub scene_height: u32,
+    /// Size the scene texture as this share of the output on each side
+    /// ([`scene_size_for`]) when the graph is resized; `None` keeps
+    /// `scene_width` x `scene_height`.
+    pub output_share: Option<f32>,
     /// Rays-per-probe growth factor between cascade levels (`4.0` matches
     /// the reference's default and is what the merge math is tuned for —
     /// changing it changes `spacing_base = sqrt(base_ray_count)` too).
@@ -97,6 +113,7 @@ impl Default for RadianceCascadesConfig {
         Self {
             scene_width: 320,
             scene_height: 180,
+            output_share: None,
             base_ray_count: 4.0,
             base_pixels_between_probes: 1.0,
             max_emitters: 64,
@@ -126,6 +143,9 @@ struct SceneUniforms {
 pub struct SceneRows {
     pub emitters: &'static str,
     pub occluders: &'static str,
+    /// The level's lighting environments, which also keep the pass running in
+    /// a scene with no light (`RadianceCascadesCompositePass`).
+    pub environment: &'static str,
 }
 
 /// The scene rows' buffers this pass has bound, by handle epoch.
@@ -270,9 +290,14 @@ fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 /// See the module doc comment for the full pipeline and how it pairs with
 /// [`RadianceCascadesCompositePass`].
 pub struct RadianceCascades2DPass {
-    scene_w: u32,
-    scene_h: u32,
-    cascade_count: u32,
+    base_ray_count: f32,
+    base_pixels_between_probes: f32,
+    output_share: Option<f32>,
+    layouts: Layouts,
+    /// The size-dependent textures and the bind groups over them.
+    targets: Targets,
+    /// The finished radiance, shared with the composite that follows a resize.
+    output: SharedRadiance,
 
     occupancy_dims: (u32, u32),
     occupancy_cell_size: f32,
@@ -286,8 +311,6 @@ pub struct RadianceCascades2DPass {
     scene_uniform_buf: wgpu::Buffer,
     scene_pipeline: wgpu::ComputePipeline,
     scene_bind_group: wgpu::BindGroup,
-    scene_bgl: wgpu::BindGroupLayout,
-    scene_view: wgpu::TextureView,
     occupancy_buf: Arc<wgpu::Buffer>,
     emitters_buf: Arc<wgpu::Buffer>,
     occluders_buf: Arc<wgpu::Buffer>,
@@ -302,18 +325,304 @@ pub struct RadianceCascades2DPass {
     follows_view: bool,
 
     seed_pipeline: wgpu::ComputePipeline,
-    seed_bind_group: wgpu::BindGroup,
     step_pipeline: wgpu::ComputePipeline,
-    jfa_step_bind_groups: Vec<wgpu::BindGroup>,
-
     dist_pipeline: wgpu::ComputePipeline,
-    dist_bind_group: wgpu::BindGroup,
-
     cascade_pipeline: wgpu::ComputePipeline,
+}
+
+/// The bind layouts the targets are bound with.
+struct Layouts {
+    scene: wgpu::BindGroupLayout,
+    seed: wgpu::BindGroupLayout,
+    step: wgpu::BindGroupLayout,
+    dist: wgpu::BindGroupLayout,
+    cascade: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+/// The finished radiance view and how many times it was replaced.
+type SharedRadiance = Arc<Mutex<(wgpu::TextureView, u64)>>;
+
+/// The scene-sized textures and bind groups over them: replaced as one on a
+/// resize, which frees the old ones.
+struct Targets {
+    scene_w: u32,
+    scene_h: u32,
+    cascade_count: u32,
+    scene_view: wgpu::TextureView,
+    seed_bind_group: wgpu::BindGroup,
+    jfa_step_bind_groups: Vec<wgpu::BindGroup>,
+    dist_bind_group: wgpu::BindGroup,
     /// Indexed by cascade level (0 = finest); dispatched in reverse order.
     cascade_bind_groups: Vec<wgpu::BindGroup>,
+    radiance_view: wgpu::TextureView,
+}
 
-    final_radiance_view: wgpu::TextureView,
+impl Targets {
+    fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        scene_w: u32,
+        scene_h: u32,
+        base_ray_count: f32,
+        base_pixels_between_probes: f32,
+    ) -> Self {
+        let cascade_count = cascade_count_for(scene_w, scene_h, base_ray_count);
+        let jfa_passes = jfa_passes_for(scene_w, scene_h);
+        log::info!(
+            "[helio-pass-radiance-cascades-2d] {scene_w}x{scene_h} scene, {cascade_count} cascades, {jfa_passes} JFA passes"
+        );
+        let view = |label| {
+            create_storage_texture(device, label, scene_w, scene_h)
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let scene_view = view("RC Scene");
+        let jfa_a_view = view("RC JFA A");
+        let jfa_b_view = view("RC JFA B");
+        let dist_view = view("RC Distance");
+        let cascade_a_view = view("RC Cascade A");
+        let cascade_b_view = view("RC Cascade B");
+        let dummy_last_view = create_storage_texture(device, "RC Cascade Dummy (top level)", 1, 1)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let uniform = |label, bytes: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let dims = uniform(
+            "RC Dims Uniform",
+            bytemuck::bytes_of(&DimsUniform {
+                dims: [scene_w as f32, scene_h as f32],
+                _pad0: 0.0,
+                _pad1: 0.0,
+            }),
+        );
+        // Seed always writes into JFA texture A.
+        let seed_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("RC JFA Seed BG"),
+            layout: &layouts.seed,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: dims.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&jfa_a_view),
+                },
+            ],
+        });
+
+        // Seed wrote A; step 0 reads A writes B, step 1 reads B writes A, ...
+        let jfa_step_bind_groups = (0..jfa_passes)
+            .map(|i| {
+                let offset = 2f32.powi(jfa_passes as i32 - i as i32 - 1);
+                let pass = uniform(
+                    "RC JFA Pass Uniform",
+                    bytemuck::bytes_of(&JfaUniform {
+                        offset,
+                        _pad0: 0.0,
+                        _pad1: 0.0,
+                        _pad2: 0.0,
+                    }),
+                );
+                let (input_view, output_view) = if i % 2 == 0 {
+                    (&jfa_a_view, &jfa_b_view)
+                } else {
+                    (&jfa_b_view, &jfa_a_view)
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("RC JFA Step BG"),
+                    layout: &layouts.step,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: dims.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: pass.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(input_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(output_view),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        // After `jfa_passes` alternating writes starting from "seed wrote A,
+        // pass 0 writes B", the final write lands in B if `jfa_passes` is
+        // odd, A if even.
+        let jfa_final_view = if jfa_passes % 2 == 0 {
+            &jfa_a_view
+        } else {
+            &jfa_b_view
+        };
+        let dist_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("RC Distance BG"),
+            layout: &layouts.dist,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: dims.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(jfa_final_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&dist_view),
+                },
+            ],
+        });
+
+        // Dispatched i = cascade_count-1 downto 0; k = that loop's 0-based
+        // iteration count. Output ping-pongs A/B by k's parity; `last_tex`
+        // (the next-coarser level, i.e. the PREVIOUS iteration's output) is
+        // therefore always the *other* texture from this iteration's own
+        // output, except the very first iteration (the top cascade), which
+        // has no coarser level to merge and reads an unused 1x1 dummy.
+        let mut cascade_bind_groups: Vec<Option<wgpu::BindGroup>> =
+            (0..cascade_count).map(|_| None).collect();
+        for k in 0..cascade_count {
+            let i = cascade_count - 1 - k;
+            let is_top = i == cascade_count - 1;
+            let out_is_a = k % 2 == 0;
+            let out_view = if out_is_a {
+                &cascade_a_view
+            } else {
+                &cascade_b_view
+            };
+            let last_view = if is_top {
+                &dummy_last_view
+            } else if out_is_a {
+                &cascade_b_view
+            } else {
+                &cascade_a_view
+            };
+
+            let buf = uniform(
+                "RC Cascade Pass Uniform",
+                bytemuck::bytes_of(&CascadeUniforms {
+                    cascade_index: i as f32,
+                    cascade_count: cascade_count as f32,
+                    base_ray_count,
+                    base_pixels_between_probes,
+                    cascade_interval: 1.0,
+                    ray_interval: 1.0,
+                    _pad2: 0.0,
+                    is_top_cascade: if is_top { 1.0 } else { 0.0 },
+                    scene_size: [scene_w as f32, scene_h as f32],
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                }),
+            );
+
+            cascade_bind_groups[i as usize] =
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("RC Cascade BG"),
+                    layout: &layouts.cascade,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&scene_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&dist_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(last_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&layouts.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(out_view),
+                        },
+                    ],
+                }));
+        }
+        let cascade_bind_groups: Vec<wgpu::BindGroup> =
+            cascade_bind_groups.into_iter().flatten().collect();
+
+        // Final iteration is k = cascade_count-1 (i = 0); its output parity
+        // tells us which physical texture holds the finished cascade-0
+        // result.
+        let radiance_view = if (cascade_count - 1) % 2 == 0 {
+            cascade_a_view
+        } else {
+            cascade_b_view
+        };
+
+        Self {
+            scene_w,
+            scene_h,
+            cascade_count,
+            scene_view,
+            seed_bind_group,
+            jfa_step_bind_groups,
+            dist_bind_group,
+            cascade_bind_groups,
+            radiance_view,
+        }
+    }
+}
+
+fn scene_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    occupancy: &wgpu::Buffer,
+    emitters: &wgpu::Buffer,
+    scene_view: &wgpu::TextureView,
+    occluders: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("RC Scene BG"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: occupancy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: emitters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(scene_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: occluders.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 impl RadianceCascades2DPass {
@@ -321,12 +630,12 @@ impl RadianceCascades2DPass {
     /// within each `u32`) — bit set means "opaque, blocks light". Caller
     /// owns and updates it (e.g. `queue.write_buffer` when a tile is mined
     /// or placed); this pass only reads it. `emitters_buf` is an array of
-    /// `{pos: vec2<f32>, radius: f32, r,g,b: f32, _pad: f32}` records (32
+    /// `{pos: vec2<f32>, radius: f32, r,g,b: f32, source: f32}` records (32
     /// bytes each), sized for at least `config.max_emitters` — set the live
     /// count via [`Self::set_emitter_count`].
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         config: RadianceCascadesConfig,
         occupancy_buf: Arc<wgpu::Buffer>,
         occupancy_dims: (u32, u32),
@@ -334,28 +643,8 @@ impl RadianceCascades2DPass {
         occupancy_origin: [f32; 2],
         emitters_buf: Arc<wgpu::Buffer>,
     ) -> Self {
-        let scene_w = config.scene_width;
-        let scene_h = config.scene_height;
-        let cascade_count = cascade_count_for(scene_w, scene_h, config.base_ray_count);
-        let jfa_passes = jfa_passes_for(scene_w, scene_h);
-        log::info!(
-            "[helio-pass-radiance-cascades-2d] {scene_w}x{scene_h} scene, {cascade_count} cascades, {jfa_passes} JFA passes"
-        );
-
-        let scene_tex = create_storage_texture(device, "RC Scene", scene_w, scene_h);
-        let scene_view = scene_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let jfa_a = create_storage_texture(device, "RC JFA A", scene_w, scene_h);
-        let jfa_b = create_storage_texture(device, "RC JFA B", scene_w, scene_h);
-        let jfa_a_view = jfa_a.create_view(&wgpu::TextureViewDescriptor::default());
-        let jfa_b_view = jfa_b.create_view(&wgpu::TextureViewDescriptor::default());
-        let dist_tex = create_storage_texture(device, "RC Distance", scene_w, scene_h);
-        let dist_view = dist_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let cascade_a = create_storage_texture(device, "RC Cascade A", scene_w, scene_h);
-        let cascade_b = create_storage_texture(device, "RC Cascade B", scene_w, scene_h);
-        let cascade_a_view = cascade_a.create_view(&wgpu::TextureViewDescriptor::default());
-        let cascade_b_view = cascade_b.create_view(&wgpu::TextureViewDescriptor::default());
-        let dummy_last = create_storage_texture(device, "RC Cascade Dummy (top level)", 1, 1);
-        let dummy_last_view = dummy_last.create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_w = config.scene_width.max(1);
+        let scene_h = config.scene_height.max(1);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("RC Sampler"),
@@ -413,55 +702,12 @@ impl RadianceCascades2DPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RC Scene BG"),
-            layout: &scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: scene_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: occupancy_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: emitters_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: occluders_buf.as_entire_binding(),
-                },
-            ],
-        });
-
         // ── Jump-flood seed + step ──────────────────────────────────────
         let jfa_shader = helio_core::shader::module(
             device,
             "RC JFA Shader",
             helio_core::include_wgsl!("../shaders/rc_jfa.wgsl"),
         );
-        let jfa_dims_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RC Dims Uniform"),
-            size: std::mem::size_of::<DimsUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(
-            &jfa_dims_buf,
-            0,
-            bytemuck::bytes_of(&DimsUniform {
-                dims: [scene_w as f32, scene_h as f32],
-                _pad0: 0.0,
-                _pad1: 0.0,
-            }),
-        );
-
         let seed_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("RC JFA Seed BGL"),
             entries: &[
@@ -486,26 +732,6 @@ impl RadianceCascades2DPass {
                 cache: None,
             },
         );
-        // Seed always writes into JFA texture A.
-        let seed_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RC JFA Seed BG"),
-            layout: &seed_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: jfa_dims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&scene_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&jfa_a_view),
-                },
-            ],
-        });
-
         let step_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("RC JFA Step BGL"),
             entries: &[
@@ -531,63 +757,6 @@ impl RadianceCascades2DPass {
                 cache: None,
             },
         );
-
-        // Seed wrote A; step 0 reads A writes B, step 1 reads B writes A, ...
-        let mut jfa_step_bind_groups = Vec::with_capacity(jfa_passes as usize);
-        for i in 0..jfa_passes {
-            let offset = 2f32.powi(jfa_passes as i32 - i as i32 - 1);
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("RC JFA Pass Uniform"),
-                size: std::mem::size_of::<JfaUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(
-                &buf,
-                0,
-                bytemuck::bytes_of(&JfaUniform {
-                    offset,
-                    _pad0: 0.0,
-                    _pad1: 0.0,
-                    _pad2: 0.0,
-                }),
-            );
-            let (input_view, output_view) = if i % 2 == 0 {
-                (&jfa_a_view, &jfa_b_view)
-            } else {
-                (&jfa_b_view, &jfa_a_view)
-            };
-            jfa_step_bind_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("RC JFA Step BG"),
-                layout: &step_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: jfa_dims_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(input_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(output_view),
-                    },
-                ],
-            }));
-        }
-        // After `jfa_passes` alternating writes starting from "seed wrote A,
-        // pass 0 writes B", the final write lands in B if `jfa_passes` is
-        // odd, A if even.
-        let jfa_final_view = if jfa_passes % 2 == 0 {
-            &jfa_a_view
-        } else {
-            &jfa_b_view
-        };
 
         // ── Distance field ──────────────────────────────────────────────
         let dist_shader = helio_core::shader::module(
@@ -619,25 +788,6 @@ impl RadianceCascades2DPass {
                 cache: None,
             },
         );
-        let dist_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RC Distance BG"),
-            layout: &dist_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: jfa_dims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(jfa_final_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&dist_view),
-                },
-            ],
-        });
-
         // ── Cascades ────────────────────────────────────────────────────
         let cascade_shader = helio_core::shader::module(
             device,
@@ -672,103 +822,40 @@ impl RadianceCascades2DPass {
             },
         );
 
-        // Dispatched i = cascade_count-1 downto 0; k = that loop's 0-based
-        // iteration count. Output ping-pongs A/B by k's parity; `last_tex`
-        // (the next-coarser level, i.e. the PREVIOUS iteration's output) is
-        // therefore always the *other* texture from this iteration's own
-        // output, except the very first iteration (the top cascade), which
-        // has no coarser level to merge and reads an unused 1x1 dummy.
-        let mut cascade_bind_groups: Vec<Option<wgpu::BindGroup>> =
-            (0..cascade_count).map(|_| None).collect();
-        for k in 0..cascade_count {
-            let i = cascade_count - 1 - k;
-            let is_top = i == cascade_count - 1;
-            let out_is_a = k % 2 == 0;
-            let out_view = if out_is_a {
-                &cascade_a_view
-            } else {
-                &cascade_b_view
-            };
-            let last_view = if is_top {
-                &dummy_last_view
-            } else if out_is_a {
-                &cascade_b_view
-            } else {
-                &cascade_a_view
-            };
-
-            let cu = CascadeUniforms {
-                cascade_index: i as f32,
-                cascade_count: cascade_count as f32,
-                base_ray_count: config.base_ray_count,
-                base_pixels_between_probes: config.base_pixels_between_probes,
-                cascade_interval: 1.0,
-                ray_interval: 1.0,
-                _pad2: 0.0,
-                is_top_cascade: if is_top { 1.0 } else { 0.0 },
-                scene_size: [scene_w as f32, scene_h as f32],
-                _pad0: 0.0,
-                _pad1: 0.0,
-            };
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("RC Cascade Pass Uniform"),
-                size: std::mem::size_of::<CascadeUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&buf, 0, bytemuck::bytes_of(&cu));
-
-            cascade_bind_groups[i as usize] =
-                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("RC Cascade BG"),
-                    layout: &cascade_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&scene_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&dist_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(last_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(out_view),
-                        },
-                    ],
-                }));
-        }
-        let cascade_bind_groups: Vec<wgpu::BindGroup> = cascade_bind_groups
-            .into_iter()
-            .map(|o| o.unwrap())
-            .collect();
-
-        // Final iteration is k = cascade_count-1 (i = 0); its output parity
-        // tells us which physical texture holds the finished cascade-0
-        // result.
-        let cascade_final_is_a = (cascade_count - 1) % 2 == 0;
-        let final_radiance_view = if cascade_final_is_a {
-            cascade_a_view
-        } else {
-            cascade_b_view
+        let layouts = Layouts {
+            scene: scene_bgl,
+            seed: seed_bgl,
+            step: step_bgl,
+            dist: dist_bgl,
+            cascade: cascade_bgl,
+            sampler,
         };
-
-        Self {
+        let targets = Targets::new(
+            device,
+            &layouts,
             scene_w,
             scene_h,
-            cascade_count,
+            config.base_ray_count,
+            config.base_pixels_between_probes,
+        );
+        let scene_bind_group = scene_bind_group(
+            device,
+            &layouts.scene,
+            &scene_uniform_buf,
+            &occupancy_buf,
+            &emitters_buf,
+            &targets.scene_view,
+            &occluders_buf,
+        );
+        let output = Arc::new(Mutex::new((targets.radiance_view.clone(), 0)));
+
+        Self {
+            base_ray_count: config.base_ray_count,
+            base_pixels_between_probes: config.base_pixels_between_probes,
+            output_share: config.output_share,
+            layouts,
+            targets,
+            output,
             occupancy_dims,
             occupancy_cell_size,
             occupancy_origin,
@@ -779,8 +866,6 @@ impl RadianceCascades2DPass {
             scene_uniform_buf,
             scene_pipeline,
             scene_bind_group,
-            scene_bgl,
-            scene_view,
             occupancy_buf,
             emitters_buf,
             occluders_buf,
@@ -792,14 +877,9 @@ impl RadianceCascades2DPass {
             bound: BoundRows::default(),
             follows_view: false,
             seed_pipeline,
-            seed_bind_group,
             step_pipeline,
-            jfa_step_bind_groups,
             dist_pipeline,
-            dist_bind_group,
             cascade_pipeline,
-            cascade_bind_groups,
-            final_radiance_view,
         }
     }
 
@@ -819,7 +899,7 @@ impl RadianceCascades2DPass {
     /// emitter rows are live (`is_member`).
     pub fn with_rows(mut self, rows: SceneRows) -> Self {
         self.rows = Some(rows);
-        self.rows_list = Box::leak(Box::new([rows.emitters, rows.occluders]));
+        self.rows_list = Box::leak(Box::new([rows.emitters, rows.occluders, rows.environment]));
         self
     }
 
@@ -838,7 +918,12 @@ impl RadianceCascades2DPass {
     /// The finished cascade-0 radiance texture, for
     /// [`RadianceCascadesCompositePass::new`].
     pub fn radiance_view(&self) -> &wgpu::TextureView {
-        &self.final_radiance_view
+        &self.targets.radiance_view
+    }
+
+    /// The scene texture's size.
+    pub fn scene_size(&self) -> (u32, u32) {
+        (self.targets.scene_w, self.targets.scene_h)
     }
 }
 
@@ -861,12 +946,52 @@ impl RenderPass for RadianceCascades2DPass {
         self.rows_list
     }
 
-    /// With scene rows, a member while some emitter row is live: a level with
-    /// no light is not darkened.
+    /// With scene rows, a member while some emitter or environment row is
+    /// live: a level with neither is not darkened.
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
         match self.rows {
-            Some(rows) => scene.holds_rows(rows.emitters),
+            Some(rows) => {
+                // Both are read every frame, so both liveness answers stay
+                // current.
+                let lit = scene.holds_rows(rows.emitters);
+                let moody = scene.holds_rows(rows.environment);
+                lit || moody
+            }
             None => true,
+        }
+    }
+
+    fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
+        let Some(share) = self.output_share else {
+            return;
+        };
+        let (scene_w, scene_h) = scene_size_for(size.output, share);
+        if (scene_w, scene_h) == (self.targets.scene_w, self.targets.scene_h) {
+            return;
+        }
+        self.targets = Targets::new(
+            device,
+            &self.layouts,
+            scene_w,
+            scene_h,
+            self.base_ray_count,
+            self.base_pixels_between_probes,
+        );
+        // Back to the caller's buffers: `prepare` binds the scene rows again.
+        self.scene_bind_group = scene_bind_group(
+            device,
+            &self.layouts.scene,
+            &self.scene_uniform_buf,
+            &self.occupancy_buf,
+            &self.emitters_buf,
+            &self.targets.scene_view,
+            &self.occluders_buf,
+        );
+        self.bound = BoundRows::default();
+        self.dirty = true;
+        if let Ok(mut output) = self.output.lock() {
+            output.0 = self.targets.radiance_view.clone();
+            output.1 += 1;
         }
     }
 
@@ -901,40 +1026,15 @@ impl RenderPass for RadianceCascades2DPass {
                 self.occluder_count = count(occluders, self.max_occluders);
                 let emitters_buf = emitters.map(|h| h.buffer.clone());
                 let occluders_buf = occluders.map(|h| h.buffer.clone());
-                self.scene_bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("RC Scene BG (rows)"),
-                    layout: &self.scene_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.scene_uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.occupancy_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: emitters_buf
-                                .as_ref()
-                                .map_or(self.emitters_buf.as_entire_binding(), |b| {
-                                    b.as_entire_binding()
-                                }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.scene_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: occluders_buf
-                                .as_ref()
-                                .map_or(self.occluders_buf.as_entire_binding(), |b| {
-                                    b.as_entire_binding()
-                                }),
-                        },
-                    ],
-                });
+                self.scene_bind_group = scene_bind_group(
+                    ctx.device,
+                    &self.layouts.scene,
+                    &self.scene_uniform_buf,
+                    &self.occupancy_buf,
+                    emitters_buf.as_ref().unwrap_or(&self.emitters_buf),
+                    &self.targets.scene_view,
+                    occluders_buf.as_ref().unwrap_or(&self.occluders_buf),
+                );
                 self.dirty = true;
             }
         }
@@ -947,7 +1047,7 @@ impl RenderPass for RadianceCascades2DPass {
                 occupancy_cell_size: self.occupancy_cell_size,
                 emitter_count: self.emitter_count,
                 occupancy_origin: self.occupancy_origin,
-                scene_size: [self.scene_w as f32, self.scene_h as f32],
+                scene_size: [self.targets.scene_w as f32, self.targets.scene_h as f32],
                 occluder_count: self.occluder_count,
                 _pad: [0; 3],
             };
@@ -958,8 +1058,8 @@ impl RenderPass for RadianceCascades2DPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
         let mut encoder = ctx.graphics_cmds();
-        let wg_x = dispatch_count(self.scene_w);
-        let wg_y = dispatch_count(self.scene_h);
+        let wg_x = dispatch_count(self.targets.scene_w);
+        let wg_y = dispatch_count(self.targets.scene_h);
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -976,10 +1076,10 @@ impl RenderPass for RadianceCascades2DPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.seed_pipeline);
-            pass.set_bind_group(0, &self.seed_bind_group, &[]);
+            pass.set_bind_group(0, &self.targets.seed_bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        for bg in &self.jfa_step_bind_groups {
+        for bg in &self.targets.jfa_step_bind_groups {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("RC JFA Step"),
                 timestamp_writes: None,
@@ -994,16 +1094,16 @@ impl RenderPass for RadianceCascades2DPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.dist_pipeline);
-            pass.set_bind_group(0, &self.dist_bind_group, &[]);
+            pass.set_bind_group(0, &self.targets.dist_bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        for i in (0..self.cascade_count).rev() {
+        for i in (0..self.targets.cascade_count).rev() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("RC Cascade"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.cascade_pipeline);
-            pass.set_bind_group(0, &self.cascade_bind_groups[i as usize], &[]);
+            pass.set_bind_group(0, &self.targets.cascade_bind_groups[i as usize], &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
@@ -1011,12 +1111,27 @@ impl RenderPass for RadianceCascades2DPass {
     }
 }
 
+/// Bytes of one `Environment` record (`rc_composite.wgsl`).
+const ENVIRONMENT_BYTES: u64 = 32;
+
 /// Render pass: composites [`RadianceCascades2DPass`]'s finished radiance
 /// texture over whatever's already in the target via a multiply blend.
 pub struct RadianceCascadesCompositePass {
     pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
-    /// Draw only while these scene rows are live (the paired cascades' emitters).
+    uniforms: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    radiance: wgpu::TextureView,
+    /// The cascades' radiance after a resize, and the last one bound.
+    source: Option<(SharedRadiance, u64)>,
+    /// One zero record: no environment, the constants apply.
+    no_environment: wgpu::Buffer,
+    /// The environment rows bound, by handle epoch.
+    bound_environment: Option<u64>,
+    environment: Option<wgpu::Buffer>,
+    environment_rows: Option<&'static str>,
+    /// Draw only while these scene rows (or the environment's) are live.
     member_rows: Option<&'static str>,
 }
 
@@ -1041,9 +1156,19 @@ impl RadianceCascadesCompositePass {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("RC Composite BGL"),
             entries: &[
-                uniform_entry_vis(0, wgpu::ShaderStages::FRAGMENT),
+                uniform_entry_vis(0, wgpu::ShaderStages::VERTEX),
                 sampled_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
                 sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1067,24 +1192,21 @@ impl RadianceCascadesCompositePass {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("RC Composite BG"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(radiance_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
+        let no_environment = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RC No Environment"),
+            size: ENVIRONMENT_BYTES,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
         });
+        let radiance = radiance_view.clone();
+        let bind_group = composite_bind_group(
+            device,
+            &bgl,
+            &uniform_buf,
+            &radiance,
+            &sampler,
+            &no_environment,
+        );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("RC Composite PL"),
             bind_group_layouts: &[Some(&bgl)],
@@ -1138,7 +1260,16 @@ impl RadianceCascadesCompositePass {
 
         Self {
             pipeline,
+            bind_layout: bgl,
             bind_group,
+            uniforms: uniform_buf,
+            sampler,
+            radiance,
+            source: None,
+            no_environment,
+            bound_environment: None,
+            environment: None,
+            environment_rows: None,
             member_rows: None,
         }
     }
@@ -1149,6 +1280,64 @@ impl RadianceCascadesCompositePass {
         self.member_rows = Some(emitters);
         self
     }
+
+    /// Rebind the radiance `cascades` replaces when the graph is resized.
+    pub fn following(mut self, cascades: &RadianceCascades2DPass) -> Self {
+        self.source = Some((cascades.output.clone(), 0));
+        self
+    }
+
+    /// Take the ambient and exposure from the scene's environment rows
+    /// (`rc_composite.wgsl`'s `Environment`): the highest priority in use
+    /// wins, else the values given to [`Self::new`]. A live environment also
+    /// keeps the pass drawing in a scene with no light.
+    pub fn with_environment_rows(mut self, rows: &'static str) -> Self {
+        self.environment_rows = Some(rows);
+        self
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.bind_group = composite_bind_group(
+            device,
+            &self.bind_layout,
+            &self.uniforms,
+            &self.radiance,
+            &self.sampler,
+            self.environment.as_ref().unwrap_or(&self.no_environment),
+        );
+    }
+}
+
+fn composite_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    radiance: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    environment: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("RC Composite BG"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(radiance),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: environment.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 impl RenderPass for RadianceCascadesCompositePass {
@@ -1160,14 +1349,18 @@ impl RenderPass for RadianceCascadesCompositePass {
         let Some(rows) = self.member_rows else {
             return true;
         };
-        let member = scene.holds_rows(rows);
+        let lit = scene.holds_rows(rows);
+        let moody = self
+            .environment_rows
+            .is_some_and(|rows| scene.holds_rows(rows));
+        let member = lit || moody;
         // Logged on a change only: why a 2D world is lit or not.
         static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
         if LAST.swap(member as u8, std::sync::atomic::Ordering::Relaxed) != member as u8 {
             let present = scene
                 .scene_buffers()
                 .is_some_and(|buffers| buffers.get(helio_core::BufferKey::of(rows)).is_some());
-            log::info!("2D lighting: emitter rows `{rows}` buffer present: {present}, live: {member}");
+            log::info!("2D lighting: emitter rows `{rows}` buffer present: {present}, live: {lit}, environment: {moody}");
         }
         member
     }
@@ -1199,7 +1392,31 @@ impl RenderPass for RadianceCascadesCompositePass {
         })
     }
 
-    fn prepare(&mut self, _ctx: &PrepareContext) -> Result<()> {
+    fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
+        let mut replaced = false;
+        if let Some((source, seen)) = &mut self.source {
+            if let Ok(source) = source.lock() {
+                if source.1 != *seen {
+                    *seen = source.1;
+                    self.radiance = source.0.clone();
+                    replaced = true;
+                }
+            }
+        }
+        if let Some(rows) = self.environment_rows {
+            let handle = ctx
+                .scene_buffers
+                .get(pulsar_scenedb::gpu::BufferKey::of(rows));
+            let epoch = handle.map(|h| h.epoch);
+            if epoch != self.bound_environment {
+                self.bound_environment = epoch;
+                self.environment = handle.map(|h| h.buffer.clone());
+                replaced = true;
+            }
+        }
+        if replaced {
+            self.rebind(ctx.device);
+        }
         Ok(())
     }
 
@@ -1211,5 +1428,20 @@ impl RenderPass for RadianceCascadesCompositePass {
         rp.set_bind_group(0, &self.bind_group, &[]);
         rp.draw(0..3, 0..1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scene_texture_is_a_share_of_the_output_and_never_larger() {
+        assert_eq!(scene_size_for([1920, 1080], 0.25), (480, 270));
+        assert_eq!(scene_size_for([1920, 1080], 0.5), (960, 540));
+        assert_eq!(scene_size_for([1920, 1080], 1.0), (1920, 1080));
+        assert_eq!(scene_size_for([1920, 1080], 4.0), (1920, 1080));
+        assert_eq!(scene_size_for([3, 1], 0.125), (1, 1));
+        assert_eq!(scene_size_for([0, 0], 0.25), (1, 1));
     }
 }

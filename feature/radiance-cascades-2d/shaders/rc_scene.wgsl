@@ -34,7 +34,8 @@ struct Emitter {
     r: f32,
     g: f32,
     b: f32,
-    _pad: f32,
+    // Radius of the glowing disc; 0 for none.
+    source: f32,
 }
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -85,10 +86,20 @@ fn cs_build_scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // A disc smaller than a texel would flicker in and out of the field.
+    let texel = 2.0 * u.view_half_extent.x / u.scene_size.x;
     var rgb = vec3<f32>(0.0);
     for (var i = 0u; i < u.emitter_count; i = i + 1u) {
         let e = emitters[i];
         let d = distance(world, e.pos);
+        // Inside a light's disc the texel is the source itself: it emits the
+        // light's colour and occludes, so rays hit it and see it, and it
+        // casts shadows of other light's glow like any shape.
+        if (e.source > 0.0 && d <= max(e.source, texel * 0.75)) {
+            occluded = 1.0;
+            rgb += vec3<f32>(e.r, e.g, e.b);
+            continue;
+        }
         let falloff = clamp(1.0 - d / max(e.radius, 1.0), 0.0, 1.0);
         rgb += vec3<f32>(e.r, e.g, e.b) * falloff * falloff;
     }

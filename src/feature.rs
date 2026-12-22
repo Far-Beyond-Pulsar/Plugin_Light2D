@@ -4,14 +4,14 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_radiance_cascades_2d::{
-    RadianceCascades2DPass, RadianceCascadesCompositePass, RadianceCascadesConfig, SceneRows,
+    scene_size_for, RadianceCascades2DPass, RadianceCascadesCompositePass,
+    RadianceCascadesConfig, SceneRows,
 };
 
-use crate::rows::{EMITTERS, OCCLUDERS};
-
+use crate::rows::{EMITTERS, ENVIRONMENTS, MAX_LIGHTS, MAX_OCCLUDERS, OCCLUDERS};
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
-/// sprites (order 0), only while a light is in the scene.
+/// sprites (order 0), only while a light or an environment is in the scene.
 pub struct Light2DFeature;
 
 impl Feature for Light2DFeature {
@@ -22,12 +22,13 @@ impl Feature for Light2DFeature {
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(crate::EMITTER_ROWS);
         registrar.consumes(crate::OCCLUDER_ROWS);
+        registrar.consumes(crate::ENVIRONMENT_ROWS);
         registrar.node(
             pass_node(
                 "light2d_world",
                 "Canvas: 2D Lighting",
                 "Passes: Output",
-                "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light is left unlit.",
+                "Global illumination of a 2D world by radiance cascades: a jump-flood distance field of the occluders, probe cascades merged from coarse to fine, multiplied onto the sprites. A level with no light and no 2D lighting environment is left unlit.",
                 |build| {
                     let settings = build
                         .env
@@ -48,10 +49,19 @@ impl Feature for Light2DFeature {
                             mapped_at_creation: false,
                         }))
                     };
+                    let (scene_width, scene_height) =
+                        scene_size_for([frame.width, frame.height], settings.resolution);
                     let cascades = RadianceCascades2DPass::new(
                         device,
                         queue,
-                        RadianceCascadesConfig::default(),
+                        RadianceCascadesConfig {
+                            scene_width,
+                            scene_height,
+                            output_share: Some(settings.resolution),
+                            max_emitters: MAX_LIGHTS,
+                            max_occluders: MAX_OCCLUDERS,
+                            ..Default::default()
+                        },
                         storage("Light2D no occupancy"),
                         (1, 1),
                         1.0,
@@ -61,6 +71,7 @@ impl Feature for Light2DFeature {
                     .with_rows(SceneRows {
                         emitters: EMITTERS,
                         occluders: OCCLUDERS,
+                        environment: ENVIRONMENTS,
                     })
                     .follow_frame_view();
                     let composite = RadianceCascadesCompositePass::new(
@@ -71,7 +82,9 @@ impl Feature for Light2DFeature {
                         settings.ambient,
                         settings.exposure,
                     )
-                    .with_rows_membership(EMITTERS);
+                    .following(&cascades)
+                    .with_rows_membership(EMITTERS)
+                    .with_environment_rows(ENVIRONMENTS);
                     build.graph.add_pass(Box::new(cascades));
                     build.graph.add_pass(Box::new(composite));
                     Ok(())
