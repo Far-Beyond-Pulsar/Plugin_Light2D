@@ -1,12 +1,12 @@
 //! The 2D world's lighting as a feature: radiance cascades over the lights
 //! and occluders, multiplied onto the canvas the sprites drew.
 
-use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
 use helio_frame_api::canvas::LAYER_USERS;
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_radiance_cascades_2d::{
-    scene_size_for, LayerRows, RadianceCascades2DPass, RadianceCascadesCompositePass,
-    RadianceCascadesConfig, SceneRows,
+    LayerRows, RadianceCascades2DPass, RadianceCascadesCompositePass, RadianceCascadesConfig,
+    SceneRows, scene_size_for,
 };
 
 use crate::rows::{EMITTERS, ENVIRONMENTS, EXCLUDERS, MAX_LIGHTS, MAX_OCCLUDERS, OCCLUDERS};
