@@ -9,47 +9,27 @@
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
 mod components;
+#[cfg(feature = "gpu")]
 mod feature;
+#[cfg(feature = "gpu")]
+mod rendering;
+#[cfg(feature = "gpu")]
 pub mod rows;
 mod settings;
 
 pub use components::*;
+#[cfg(feature = "gpu")]
 pub use feature::Light2DFeature;
-pub use settings::{Light2DSettings, LIGHT2D};
-
-/// The placed emitters the cascades read.
-pub const EMITTER_ROWS: helio_core::BufferContract<[u32; 8]> =
-    helio_core::BufferContract::new(rows::EMITTERS);
-/// The placed occluder shapes the cascades read.
-pub const OCCLUDER_ROWS: helio_core::BufferContract<[u32; 8]> =
-    helio_core::BufferContract::new(rows::OCCLUDERS);
-/// One row while some light leaves a light layer dark ([`rows::EXCLUDERS`]).
-pub const EXCLUDER_ROWS: [helio_core::BufferContract<u32>; 3] = [
-    helio_core::BufferContract::new(rows::EXCLUDERS[0]),
-    helio_core::BufferContract::new(rows::EXCLUDERS[1]),
-    helio_core::BufferContract::new(rows::EXCLUDERS[2]),
-];
-/// The placed lighting environments the composite reads.
-pub const ENVIRONMENT_ROWS: helio_core::BufferContract<[u32; 8]> =
-    helio_core::BufferContract::new(rows::ENVIRONMENTS);
-
-fn derivation(
-    device: &wgpu::Device,
-    keys: helio_scene_join::RowJoinKeys,
-) -> Box<dyn helio_scene_join::SceneDerivation> {
-    Box::new(rows::scene_rows(device, keys))
-}
-
-/// The lighting feature set.
-pub fn render_features() -> helio_feature_api::FeatureSet {
-    helio_feature_api::FeatureSet::new().with(Light2DFeature)
-}
+#[cfg(feature = "gpu")]
+pub use rendering::{
+    EMITTER_ROWS, ENVIRONMENT_ROWS, EXCLUDER_ROWS, OCCLUDER_ROWS, render_features,
+};
+pub use settings::{LIGHT2D, Light2DSettings};
 
 /// Everything the plugin registers.
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
-    use engine_backend::scene::helio_bridge::SceneRowsRegistration;
+    use engine_backend::scene::pick::{PickRegistration, PickShape};
     use engine_backend::scene::{ClassSpec, ComponentsBuilder};
-    use engine_backend::subsystems::render::RenderFeatureRegistration;
 
     p.components()
         .class::<Light2DComponent>(ClassSpec::default());
@@ -64,63 +44,34 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<Light2DEnvironmentComponent>(ClassSpec::default());
     // Picking and framing: a light by a small box, an occluder by its shape.
-    p.add(
-        engine_backend::subsystems::render::helio_renderer::PickRegistration {
-            origin: p.origin(),
-            name: "light2d.lights",
-            shape: |world, object| {
-                light2d_local_bounds(world, object).map(|(min, max)| {
-                    engine_backend::subsystems::render::helio_renderer::PickShape::Box { min, max }
-                })
-            },
-            hit: None,
-            triangles: None,
-            sub_objects: None,
-        },
-    );
-    p.add(
-        engine_backend::subsystems::render::helio_renderer::PickRegistration {
-            origin: p.origin(),
-            name: "light2d.occluders",
-            shape: |world, object| {
-                occluder2d_local_bounds(world, object).map(|(min, max)| {
-                    engine_backend::subsystems::render::helio_renderer::PickShape::Box { min, max }
-                })
-            },
-            hit: None,
-            triangles: None,
-            sub_objects: None,
-        },
-    );
-    p.add(SceneRowsRegistration {
+    p.add(PickRegistration {
         origin: p.origin(),
-        name: "light2d.rows",
-        register_columns: components::register_columns,
-        derivation: Some(derivation),
+        name: "light2d.lights",
+        shape: |world, object| {
+            light2d_local_bounds(world, object).map(|(min, max)| PickShape::Box { min, max })
+        },
+        hit: None,
+        triangles: None,
+        sub_objects: None,
     });
-    p.add(RenderFeatureRegistration {
+    p.add(PickRegistration {
         origin: p.origin(),
-        features: render_features,
-        configure: |config| {
-            use engine_backend::subsystems::render::helio_renderer::project_settings;
-            config.with_feature(Light2DSettings::from_settings(&project_settings::resolved(
-                &LIGHT2D,
-            )))
+        name: "light2d.occluders",
+        shape: |world, object| {
+            occluder2d_local_bounds(world, object).map(|(min, max)| PickShape::Box { min, max })
         },
+        hit: None,
+        triangles: None,
+        sub_objects: None,
     });
-    // The project's `light2d` settings group.
-    p.add(
-        pulsar_settings::project::rendering::SettingsGroupRegistration {
-            origin: p.origin(),
-            group: &LIGHT2D,
-        },
-    );
+    #[cfg(feature = "gpu")]
+    rendering::build(p);
 }
 
 #[cfg(feature = "dll")]
 plugin_editor_api::export_library_plugin!();
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu"))]
 mod tests {
     #[test]
     fn registers_its_feature() {

@@ -8,32 +8,43 @@ description = "Lighting 2D (`pulsar.light2d`): the plugin's root crate; Light2D 
 
 [features]
 default = ["gpu"]
-# `#[derive(SceneStore)]` checks the deriving crate's own `gpu` feature.
-gpu = []
-dll = ["dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
+# What draws the 2D lights: their rows, the cascades and their settings. A
+# dedicated server builds the plugin without it.
+gpu = [
+    "dep:helio-core",
+    "dep:helio-feature-api",
+    "dep:helio-frame-api",
+    "dep:helio-scene-join",
+    "dep:helio-pass-radiance-cascades-2d",
+    "dep:wgpu",
+    "helio_component/gpu",
+    "pulsar_scenedb/gpu",
+    "engine_backend/render",
+]
+dll = ["gpu", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # No editor registrations yet; the feature exists so the installed set can name it.
-editor = []
+editor = ["gpu"]
 
 [dependencies]
 plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
 helio_component = { workspace = true }
 engine_class_derive = { workspace = true }
-engine_backend = { path = "../../../crates/core/engine_backend", default-features = false, features = ["render"] }
+engine_backend = { path = "../../../crates/core/engine_backend", default-features = false }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scenedb_derive = { workspace = true }
 pulsar_world_registry = { workspace = true }
 glam = { workspace = true }
-helio-core = { workspace = true }
+helio-core = { workspace = true, optional = true }
 helio-settings = { workspace = true }
 pulsar_settings = { workspace = true }
-helio-feature-api = { workspace = true }
-helio-frame-api = { workspace = true }
-helio-scene-join = { workspace = true }
-helio-pass-radiance-cascades-2d = { workspace = true }
+helio-feature-api = { workspace = true, optional = true }
+helio-frame-api = { workspace = true, optional = true }
+helio-scene-join = { workspace = true, optional = true }
+helio-pass-radiance-cascades-2d = { workspace = true, optional = true }
 bytemuck = { workspace = true, features = ["derive"] }
-wgpu = { workspace = true }
+wgpu = { workspace = true, optional = true }
 tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

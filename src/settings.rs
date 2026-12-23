@@ -1,7 +1,7 @@
 //! The 2D lighting's project settings, described once (as `helio_settings`
 //! describes the renderer's).
 
-use helio_settings::{choice, number, pick, Group, Resolved};
+use helio_settings::{Group, Resolved, choice, number, pick};
 
 /// The lighting's look (the light a corner no light reaches keeps, and how
 /// strongly the lights add to it) and the size of its texture.
