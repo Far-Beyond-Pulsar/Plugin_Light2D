@@ -29,9 +29,9 @@ const ROW_BYTES: u64 = 32;
 const SIZE_WORD: u32 = 2;
 
 const LIGHT_PLACEMENT: Placement =
-    Placement::new("light2d", include_str!("rows_light2d.wgsl")).reads_owner();
+    Placement::new("light2d", include_str!("rows_light2d.wgsl")).from_owner();
 const OCCLUDER_PLACEMENT: Placement =
-    Placement::new("occluder2d", include_str!("rows_occluder2d.wgsl")).reads_owner();
+    Placement::new("occluder2d", include_str!("rows_occluder2d.wgsl")).from_owner();
 
 /// The word of an environment row saying it is in use.
 const ON_WORD: u32 = 0;
@@ -124,5 +124,13 @@ mod tests {
             .validate(&module)
             .expect("validate");
         }
+    }
+
+    /// The lighting is framed by the frame camera, which is relative to the
+    /// frame origin, so the lights and occluders are too.
+    #[test]
+    fn lights_and_occluders_are_placed_relative_to_the_frame_origin() {
+        assert!(LIGHT_PLACEMENT.follows_origin);
+        assert!(OCCLUDER_PLACEMENT.follows_origin);
     }
 }
