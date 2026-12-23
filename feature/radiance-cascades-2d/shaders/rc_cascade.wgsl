@@ -63,10 +63,44 @@ struct CascadeUniforms {
 @group(0) @binding(3) var last_tex: texture_2d<f32>;
 @group(0) @binding(4) var rc_sampler: sampler;
 @group(0) @binding(5) var out_tex: texture_storage_2d<rgba16float, write>;
+// The direct light in front of occluder surfaces (`rc_scene.wgsl`,
+// `cs_light_surfaces`): A = 1 for empty texels, 0 inside an occluder.
+@group(0) @binding(6) var surface_tex: texture_2d<f32>;
+
+// How far back along a ray, in scene texels, the empty space in front of the
+// surface it hit is read.
+const SURFACE_STEP_BACK: f32 = 1.5;
+
+fn surface_at(texel: vec2<f32>) -> vec4<f32> {
+    let coord = clamp(texel, vec2<f32>(0.0), cu.scene_size - 1.0);
+    return textureLoad(surface_tex, vec2<i32>(coord), 0);
+}
+
+// The radiance a ray sees where it meets an occluder, at `hit` (scene
+// texels) going `ray_dir`: a light's disc glows by itself; any other surface
+// re-emits the light arriving on the side the ray came from. `inside` is a
+// cascade-0 probe that is itself in an occluder.
+fn hit_radiance(hit: vec2<f32>, uv: vec2<f32>, ray_dir: vec2<f32>, inside: bool) -> vec3<f32> {
+    let texel = textureSampleLevel(scene_tex, rc_sampler, uv, 0.0);
+    // Empty texels are black, so dividing by the coverage leaves the
+    // occluder's own colour at its edge.
+    let emitted = texel.rgb / max(texel.a, 0.001);
+    if (dot(emitted, vec3<f32>(1.0)) > 0.0) {
+        return emitted;
+    }
+    if (inside) {
+        return surface_at(hit).rgb;
+    }
+    var front = surface_at(hit - ray_dir * SURFACE_STEP_BACK);
+    if (front.a <= 0.0) {
+        front = surface_at(hit - ray_dir * (2.0 * SURFACE_STEP_BACK));
+    }
+    return front.rgb * front.a;
+}
 
 // Sphere-traces `ray_start` -> `ray_end` (scene texels) against the
-// distance field. Returns the hit occluder's emitted radiance with `a = 1`,
-// or zero (`a = 0`) when the segment reaches its end unblocked.
+// distance field. Returns the hit occluder's radiance with `a = 1`, or zero
+// (`a = 0`) when the segment reaches its end unblocked.
 fn raymarch(ray_start: vec2<f32>, ray_end: vec2<f32>, scale: f32, one_over_size: vec2<f32>, min_step: f32) -> vec4<f32> {
     let ray_length = length(ray_end - ray_start);
     if (ray_length <= 0.0) {
@@ -85,7 +119,8 @@ fn raymarch(ray_start: vec2<f32>, ray_end: vec2<f32>, scale: f32, one_over_size:
         }
         let df = textureSampleLevel(dist_tex, rc_sampler, ray_uv, 0.0).r;
         if (df <= min_step) {
-            return vec4<f32>(textureSampleLevel(scene_tex, rc_sampler, ray_uv, 0.0).rgb, 1.0);
+            let inside = dist == 0.0 && cu.cascade_index == 0.0;
+            return vec4<f32>(hit_radiance(ray_uv * cu.scene_size, ray_uv, ray_dir, inside), 1.0);
         }
         dist += df * scale;
         ray_uv += ray_dir * (df * scale * one_over_size);

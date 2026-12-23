@@ -430,6 +430,35 @@ fn open_space_falls_off_without_dark_bands() {
     }
 }
 
+/// A wall within the light's radius re-emits the light on the side it
+/// receives it, never on the far side.
+#[test]
+fn a_lit_wall_does_not_glow_on_its_far_side() {
+    let mut scene = Scene {
+        occluded: vec![false; (W * H) as usize],
+        emitter_block: ([16, 60], [24, 68]),
+    };
+    // Eight texels right of the light's centre, well inside its radius of 16.
+    for y in 0..H {
+        for x in 28..31 {
+            scene.occluded[(y * W + x) as usize] = true;
+        }
+    }
+    let Some(radiance) = pollster::block_on(render_with(&scene, 2.0)) else {
+        return;
+    };
+    let lit = at(&radiance, 26, 64);
+    assert!(lit > 0.01, "the near side is lit: {lit}");
+    let (leak, (x, y)) = (34..W)
+        .flat_map(|x| (0..H).map(move |y| (x, y)))
+        .map(|(x, y)| (at(&radiance, x, y), (x, y)))
+        .fold((0.0f32, (0, 0)), |a, b| if b.0 > a.0 { b } else { a });
+    assert!(
+        leak <= lit * 0.01,
+        "the wall glows where it shadows: {leak} at ({x}, {y}), near side {lit}"
+    );
+}
+
 #[test]
 fn a_light_disc_lights_open_space_without_an_occluder() {
     let scene = Scene {
