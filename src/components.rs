@@ -5,9 +5,13 @@
 //! read the placed rows as their emitters and occluder shapes. A disabled
 //! component's row is zero, which the join skips.
 
+#[cfg(feature = "gpu")]
+mod rows;
+#[cfg(feature = "gpu")]
+pub use rows::*;
+
 use engine_class_derive::{engine_class, world_component};
 use pulsar_reflection::Reflectable;
-use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore};
 use pulsar_scenedb_derive::SceneStore;
 use serde::{Deserialize, Serialize};
 
@@ -181,7 +185,11 @@ impl Occluder2DComponent {
             OccluderShape::Box => (self.half_extents, 0u32),
             OccluderShape::Circle => ([self.radius, self.radius], 1u32),
         };
-        if !self.enabled || !(half[0] > 0.0 && half[1] > 0.0) || !half[0].is_finite() || !half[1].is_finite() {
+        if !self.enabled
+            || !(half[0] > 0.0 && half[1] > 0.0)
+            || !half[0].is_finite()
+            || !half[1].is_finite()
+        {
             return Occluder2DSourceRow::default();
         }
         Occluder2DSourceRow {
@@ -274,29 +282,6 @@ pub struct Light2DEnvironmentSourceRow {
     pub environment: [u32; 8],
 }
 
-fn environment_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
-    // SAFETY: as `light_dispatch`, for `Light2DEnvironmentComponent`.
-    let environment = unsafe { &*(data as *const Light2DEnvironmentComponent) };
-    pulsar_scenedb::gpu::write_derived_row(mirror, row, &environment.to_row(), is_new_insert);
-}
-
-fn environment_clear(mirror: &GpuMirrorHandle, row: u32) {
-    pulsar_scenedb::gpu::clear_derived_row::<Light2DEnvironmentSourceRow>(mirror, row);
-}
-
-pulsar_scenedb::pulsar_reflection::inventory::submit! {
-    pulsar_scenedb::gpu::GpuMirrorRegistration {
-        component_id: pulsar_scenedb::component_id::<Light2DEnvironmentComponent>,
-        dispatch: environment_dispatch,
-    }
-}
-pulsar_scenedb::pulsar_reflection::inventory::submit! {
-    pulsar_scenedb::gpu::GpuClearRegistration {
-        component_id: pulsar_scenedb::component_id::<Light2DEnvironmentComponent>,
-        clear: environment_clear,
-    }
-}
-
 /// Half the thickness of a 2D object's pick box in Z, world units.
 const SLAB: f32 = 0.05;
 
@@ -310,7 +295,10 @@ pub fn light2d_local_bounds(
     if enabled_components_of::<Light2DComponent>(world, object).is_empty() {
         return None;
     }
-    Some((glam::Vec3::new(-0.3, -0.3, -SLAB), glam::Vec3::new(0.3, 0.3, SLAB)))
+    Some((
+        glam::Vec3::new(-0.3, -0.3, -SLAB),
+        glam::Vec3::new(0.3, 0.3, SLAB),
+    ))
 }
 
 /// An occluder is picked by its shape.
@@ -335,7 +323,10 @@ pub fn occluder2d_local_bounds(
             half[0] * c.abs() + half[1] * s.abs(),
             half[0] * s.abs() + half[1] * c.abs(),
         );
-        let (min, max) = (glam::Vec3::new(-hx, -hy, -SLAB), glam::Vec3::new(hx, hy, SLAB));
+        let (min, max) = (
+            glam::Vec3::new(-hx, -hy, -SLAB),
+            glam::Vec3::new(hx, hy, SLAB),
+        );
         local = Some(match local {
             Some((lo, hi)) => (lo.min(min), hi.max(max)),
             None => (min, max),
@@ -369,59 +360,6 @@ pub struct Occluder2DSourceRow {
     pub shape: [u32; 8],
 }
 
-fn light_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
-    // SAFETY: SceneDB reaches this only through `Light2DComponent`'s own
-    // `ComponentId`, with a pointer to a live value.
-    let light = unsafe { &*(data as *const Light2DComponent) };
-    pulsar_scenedb::gpu::write_derived_row(mirror, row, &light.to_row(), is_new_insert);
-}
-
-fn light_clear(mirror: &GpuMirrorHandle, row: u32) {
-    pulsar_scenedb::gpu::clear_derived_row::<Light2DSourceRow>(mirror, row);
-}
-
-fn occluder_dispatch(mirror: &GpuMirrorHandle, row: u32, data: *const (), is_new_insert: bool) {
-    // SAFETY: as `light_dispatch`, for `Occluder2DComponent`.
-    let occluder = unsafe { &*(data as *const Occluder2DComponent) };
-    pulsar_scenedb::gpu::write_derived_row(mirror, row, &occluder.to_row(), is_new_insert);
-}
-
-fn occluder_clear(mirror: &GpuMirrorHandle, row: u32) {
-    pulsar_scenedb::gpu::clear_derived_row::<Occluder2DSourceRow>(mirror, row);
-}
-
-pulsar_scenedb::pulsar_reflection::inventory::submit! {
-    pulsar_scenedb::gpu::GpuMirrorRegistration {
-        component_id: pulsar_scenedb::component_id::<Light2DComponent>,
-        dispatch: light_dispatch,
-    }
-}
-pulsar_scenedb::pulsar_reflection::inventory::submit! {
-    pulsar_scenedb::gpu::GpuClearRegistration {
-        component_id: pulsar_scenedb::component_id::<Light2DComponent>,
-        clear: light_clear,
-    }
-}
-pulsar_scenedb::pulsar_reflection::inventory::submit! {
-    pulsar_scenedb::gpu::GpuMirrorRegistration {
-        component_id: pulsar_scenedb::component_id::<Occluder2DComponent>,
-        dispatch: occluder_dispatch,
-    }
-}
-pulsar_scenedb::pulsar_reflection::inventory::submit! {
-    pulsar_scenedb::gpu::GpuClearRegistration {
-        component_id: pulsar_scenedb::component_id::<Occluder2DComponent>,
-        clear: occluder_clear,
-    }
-}
-
-/// Registers the lighting classes' source-row columns.
-pub fn register_columns(store: &mut SceneGpuStore, device: &std::sync::Arc<wgpu::Device>) {
-    Light2DSourceRow::register_gpu_columns_growable(store, 64, device);
-    Occluder2DSourceRow::register_gpu_columns_growable(store, 64, device);
-    Light2DEnvironmentSourceRow::register_gpu_columns_growable(store, 16, device);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,9 +388,17 @@ mod tests {
 
     #[test]
     fn a_light_row_carries_its_source_radius() {
-        let row = Light2DComponent { source_radius: 0.75, ..Default::default() }.to_row();
+        let row = Light2DComponent {
+            source_radius: 0.75,
+            ..Default::default()
+        }
+        .to_row();
         assert_eq!(f32::from_bits(row.emitter[6]), 0.75);
-        let bad = Light2DComponent { source_radius: -1.0, ..Default::default() }.to_row();
+        let bad = Light2DComponent {
+            source_radius: -1.0,
+            ..Default::default()
+        }
+        .to_row();
         assert_eq!(f32::from_bits(bad.emitter[6]), 0.0);
     }
 
@@ -483,11 +429,20 @@ mod tests {
 
     #[test]
     fn disabled_or_sizeless_rows_are_zero() {
-        let off = Light2DComponent { enabled: false, ..Default::default() };
+        let off = Light2DComponent {
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(off.to_row(), Light2DSourceRow::default());
-        let flat = Occluder2DComponent { half_extents: [1.0, 0.0], ..Default::default() };
+        let flat = Occluder2DComponent {
+            half_extents: [1.0, 0.0],
+            ..Default::default()
+        };
         assert_eq!(flat.to_row(), Occluder2DSourceRow::default());
-        let gone = Occluder2DComponent { enabled: false, ..Default::default() };
+        let gone = Occluder2DComponent {
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(gone.to_row(), Occluder2DSourceRow::default());
     }
 
@@ -502,9 +457,15 @@ mod tests {
         let row = environment.to_row().environment;
         assert_eq!(row[0], 1);
         assert_eq!(row[1] as i32, -3);
-        assert_eq!([row[2], row[3], row[4]].map(f32::from_bits), [0.1, 0.2, 0.3]);
+        assert_eq!(
+            [row[2], row[3], row[4]].map(f32::from_bits),
+            [0.1, 0.2, 0.3]
+        );
         assert_eq!(f32::from_bits(row[5]), 2.0);
-        let off = Light2DEnvironmentComponent { enabled: false, ..environment };
+        let off = Light2DEnvironmentComponent {
+            enabled: false,
+            ..environment
+        };
         assert_eq!(off.to_row(), Light2DEnvironmentSourceRow::default());
     }
 

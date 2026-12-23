@@ -2,9 +2,13 @@
 //! occluder is placed at its owner's X and Y, as the 32-byte `Emitter` and
 //! `Occluder` records of the radiance cascades.
 
-use helio_scene_join::{placement::GATE_HIDDEN, BufferKey, Placement, RowJoin, RowJoinKeys, RowTable};
+use helio_scene_join::{
+    BufferKey, Placement, RowJoin, RowJoinKeys, RowTable, placement::GATE_HIDDEN,
+};
 
-use crate::components::{ENVIRONMENT_SOURCES_BUFFER, LIGHT_SOURCES_BUFFER, OCCLUDER_SOURCES_BUFFER};
+use crate::components::{
+    ENVIRONMENT_SOURCES_BUFFER, LIGHT_SOURCES_BUFFER, OCCLUDER_SOURCES_BUFFER,
+};
 
 /// The placed emitters (the cascades' `Emitter`, 8 words).
 pub const EMITTERS: &str = "light2d_emitters";
