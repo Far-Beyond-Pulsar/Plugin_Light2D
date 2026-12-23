@@ -50,6 +50,11 @@
 //! probe's interval start, then weights them bilinearly (the "bilinear
 //! fix"), so a coarser probe behind an occluder contributes nothing.
 //!
+//! An occluder also re-emits the direct light it receives (`cs_light_surfaces`
+//! in `shaders/rc_scene.wgsl`), which is how a light without a disc lights the
+//! world. A ray reads that light in front of the surface it hits, so an
+//! occluder never glows on the side it shadows.
+//!
 //! The distance field raymarch (`raymarch()` in `rc_cascade.wgsl`) sphere-
 //! traces: at each step it jumps by the distance-to-nearest-occluder rather
 //! than a fixed small increment, so empty space is crossed in a handful of
@@ -350,6 +355,9 @@ pub struct RadianceCascades2DPass {
     scene_pipeline: wgpu::ComputePipeline,
     /// One per solve of `targets`, in order.
     scene_bind_groups: Vec<wgpu::BindGroup>,
+    surface_pipeline: wgpu::ComputePipeline,
+    /// One per solve of `targets`, in order.
+    surface_bind_groups: Vec<wgpu::BindGroup>,
     /// The scene rows' buffers, once published.
     row_emitters: Option<wgpu::Buffer>,
     row_occluders: Option<wgpu::Buffer>,
@@ -378,6 +386,7 @@ pub struct RadianceCascades2DPass {
 /// The bind layouts the targets are bound with.
 struct Layouts {
     scene: wgpu::BindGroupLayout,
+    surface: wgpu::BindGroupLayout,
     seed: wgpu::BindGroupLayout,
     step: wgpu::BindGroupLayout,
     dist: wgpu::BindGroupLayout,
@@ -400,6 +409,8 @@ struct Targets {
     seed_bind_group: wgpu::BindGroup,
     jfa_step_bind_groups: Vec<wgpu::BindGroup>,
     dist_bind_group: wgpu::BindGroup,
+    /// The distance field, which every layer shares.
+    dist_view: wgpu::TextureView,
     /// One per solved layer, lowest first: layer 0's always.
     solves: Vec<Solve>,
 }
@@ -409,6 +420,8 @@ struct Targets {
 struct Solve {
     layer: u32,
     scene_view: wgpu::TextureView,
+    /// The direct light in front of the occluder surfaces.
+    surface_view: wgpu::TextureView,
     /// Indexed by cascade level (0 = finest); dispatched in reverse order.
     cascade_bind_groups: Vec<wgpu::BindGroup>,
     radiance_view: wgpu::TextureView,
@@ -601,6 +614,7 @@ impl Targets {
             .zip(scene_views)
             .map(|(layer, scene_view)| {
                 let result_view = view("RC Cascade Result");
+                let surface_view = view("RC Surface Light");
                 let (a_view, b_view) = if ends_in_a {
                     (&result_view, &scratch_view)
                 } else {
@@ -646,6 +660,10 @@ impl Targets {
                                     binding: 5,
                                     resource: wgpu::BindingResource::TextureView(out_view),
                                 },
+                                wgpu::BindGroupEntry {
+                                    binding: 6,
+                                    resource: wgpu::BindingResource::TextureView(&surface_view),
+                                },
                             ],
                         })
                     })
@@ -653,6 +671,7 @@ impl Targets {
                 Solve {
                     layer,
                     scene_view,
+                    surface_view,
                     cascade_bind_groups,
                     radiance_view: result_view,
                 }
@@ -667,6 +686,7 @@ impl Targets {
             seed_bind_group,
             jfa_step_bind_groups,
             dist_bind_group,
+            dist_view,
             solves,
         }
     }
@@ -705,6 +725,38 @@ fn scene_bind_group(
                 binding: 4,
                 resource: occluders.as_entire_binding(),
             },
+        ],
+    })
+}
+
+fn surface_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    emitters: &wgpu::Buffer,
+    scene_view: &wgpu::TextureView,
+    dist_view: &wgpu::TextureView,
+    surface_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let texture = |binding, view| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("RC Surface BG"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: emitters.as_entire_binding(),
+            },
+            texture(5, scene_view),
+            texture(6, dist_view),
+            texture(7, surface_view),
         ],
     })
 }
@@ -757,6 +809,32 @@ impl RadianceCascades2DPass {
                 storage_read_entry(4),
             ],
         });
+        let surface_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("RC Surface BGL"),
+            entries: &[
+                uniform_entry(0),
+                storage_read_entry(2),
+                sampled_tex_entry(5, wgpu::ShaderStages::COMPUTE),
+                sampled_tex_entry(6, wgpu::ShaderStages::COMPUTE),
+                storage_tex_write_entry(7),
+            ],
+        });
+        let surface_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("RC Surface PL"),
+            bind_group_layouts: &[Some(&surface_bgl)],
+            immediate_size: 0,
+        });
+        let surface_pipeline = helio_core::shader::create_compute_pipeline(
+            &device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("RC Surface Pipeline"),
+                layout: Some(&surface_pl),
+                module: &scene_shader,
+                entry_point: Some("cs_light_surfaces"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         // No occluder shapes until a host publishes rows: one zero record.
         let occluders_buf = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("RC Occluders (none)"),
@@ -889,6 +967,7 @@ impl RadianceCascades2DPass {
                 sampled_tex_entry(3, wgpu::ShaderStages::COMPUTE),
                 sampler_entry(4, wgpu::ShaderStages::COMPUTE),
                 storage_tex_write_entry(5),
+                sampled_tex_entry(6, wgpu::ShaderStages::COMPUTE),
             ],
         });
         let cascade_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -910,6 +989,7 @@ impl RadianceCascades2DPass {
 
         let layouts = Layouts {
             scene: scene_bgl,
+            surface: surface_bgl,
             seed: seed_bgl,
             step: step_bgl,
             dist: dist_bgl,
@@ -944,6 +1024,8 @@ impl RadianceCascades2DPass {
             scene_uniform_bufs,
             scene_pipeline,
             scene_bind_groups: Vec::new(),
+            surface_pipeline,
+            surface_bind_groups: Vec::new(),
             row_emitters: None,
             row_occluders: None,
             layer_rows: None,
@@ -967,7 +1049,7 @@ impl RadianceCascades2DPass {
         pass
     }
 
-    /// Bind each solve's scene build over the scene rows' buffers, or the
+    /// Bind each solve's scene build and surface lighting over the scene rows' buffers, or the
     /// caller's while no rows are published.
     fn bind_scenes(&mut self, device: &wgpu::Device) {
         self.scene_bind_groups = self
@@ -983,6 +1065,22 @@ impl RadianceCascades2DPass {
                     self.row_emitters.as_ref().unwrap_or(&self.emitters_buf),
                     &solve.scene_view,
                     self.row_occluders.as_ref().unwrap_or(&self.occluders_buf),
+                )
+            })
+            .collect();
+        self.surface_bind_groups = self
+            .targets
+            .solves
+            .iter()
+            .map(|solve| {
+                surface_bind_group(
+                    device,
+                    &self.layouts.surface,
+                    &self.scene_uniform_bufs[solve.layer as usize],
+                    self.row_emitters.as_ref().unwrap_or(&self.emitters_buf),
+                    &solve.scene_view,
+                    &self.targets.dist_view,
+                    &solve.surface_view,
                 )
             })
             .collect();
@@ -1231,6 +1329,15 @@ impl RenderPass for RadianceCascades2DPass {
             });
             pass.set_pipeline(&self.dist_pipeline);
             pass.set_bind_group(0, &self.targets.dist_bind_group, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        for bind_group in &self.surface_bind_groups {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("RC Surface Light"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.surface_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         for solve in &self.targets.solves {
