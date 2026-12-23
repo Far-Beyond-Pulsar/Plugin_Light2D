@@ -7,7 +7,8 @@ use helio_scene_join::{
 };
 
 use crate::components::{
-    ENVIRONMENT_SOURCES_BUFFER, LIGHT_SOURCES_BUFFER, OCCLUDER_SOURCES_BUFFER,
+    ENVIRONMENT_SOURCES_BUFFER, LIGHT_SOURCES_BUFFER, Light2DEnvironmentSourceRow,
+    Light2DSourceRow, OCCLUDER_SOURCES_BUFFER, Occluder2DSourceRow,
 };
 
 /// The placed emitters (the cascades' `Emitter`, 8 words).
@@ -23,7 +24,20 @@ pub const MAX_ENVIRONMENTS: u32 = 16;
 pub const MAX_LIGHTS: u32 = 64;
 pub const MAX_OCCLUDERS: u32 = 64;
 
-const ROW_BYTES: u64 = 32;
+/// Bytes of a source row and of the record it becomes (the contracts'); the
+/// tables below copy rows of this size.
+const ROW_BYTES: u64 = size_of::<Light2DSourceRow>() as u64;
+const ROW_WORDS: u32 = (ROW_BYTES / 4) as u32;
+const _: () = assert!(
+    size_of::<Occluder2DSourceRow>() as u64 == ROW_BYTES
+        && size_of::<Light2DEnvironmentSourceRow>() as u64 == ROW_BYTES
+);
+const _: () = {
+    crate::rendering::EMITTER_ROWS.assert_producer::<Light2DSourceRow>(EMITTERS);
+    crate::rendering::OCCLUDER_ROWS.assert_producer::<Occluder2DSourceRow>(OCCLUDERS);
+    crate::rendering::ENVIRONMENT_ROWS
+        .assert_producer::<Light2DEnvironmentSourceRow>(ENVIRONMENTS);
+};
 /// The radius word of an emitter and the half width of a shape: zero turns the
 /// row off.
 const SIZE_WORD: u32 = 2;
@@ -52,7 +66,7 @@ pub fn scene_rows(device: &wgpu::Device, keys: RowJoinKeys) -> RowJoin {
     // Packed: a source row is keyed by its component instance's entity, so a
     // light on any later entity would sit past the rows the cascades read.
     let table = |label, key, source, placement, capacity| {
-        RowTable::new(label, key, source, ROW_BYTES, 8, GATE_HIDDEN)
+        RowTable::new(label, key, source, ROW_BYTES, ROW_WORDS, GATE_HIDDEN)
             .placed_by(placement)
             .gated_on(SIZE_WORD)
             .packed(capacity)
@@ -97,7 +111,7 @@ pub fn scene_rows(device: &wgpu::Device, keys: RowJoinKeys) -> RowJoin {
                 BufferKey::of(ENVIRONMENTS),
                 BufferKey::of(ENVIRONMENT_SOURCES_BUFFER),
                 ROW_BYTES,
-                8,
+                ROW_WORDS,
                 GATE_HIDDEN,
             )
             .gated_on(ON_WORD)
