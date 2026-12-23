@@ -15,4 +15,4 @@ log = { workspace = true }
 [dev-dependencies]
 glam = { workspace = true }
 pollster = "0.4"
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }

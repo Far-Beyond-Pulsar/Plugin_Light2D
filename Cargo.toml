@@ -41,7 +41,7 @@ serde_json = { workspace = true }
 [dev-dependencies]
 helio-graph-asset = { workspace = true }
 helio-presets = { workspace = true }
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 
 [lints]
 workspace = true
