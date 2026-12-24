@@ -251,6 +251,7 @@ fn create_storage_texture(device: &wgpu::Device, label: &str, w: u32, h: u32) ->
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

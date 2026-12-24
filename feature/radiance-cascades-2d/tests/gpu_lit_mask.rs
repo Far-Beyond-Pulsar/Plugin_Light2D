@@ -231,6 +231,7 @@ fn render(mask: Option<wgpu::Color>) -> Option<Vec<[u8; 4]>> {
         format: TARGET,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target = texture.create_view(&Default::default());
     let mut graph = RenderGraph::new(&device, &queue);
