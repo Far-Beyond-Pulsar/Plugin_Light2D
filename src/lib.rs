@@ -8,6 +8,10 @@
 
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
+// This root's text (`locales/`).
+#[cfg(feature = "editor")]
+rust_i18n::i18n!("locales", fallback = "en");
+
 mod components;
 #[cfg(feature = "gpu")]
 mod feature;
@@ -28,6 +32,9 @@ pub use settings::{LIGHT2D, Light2DSettings};
 
 /// Everything the plugin registers.
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // The property categories, translated where shown (`locales/`).
+    #[cfg(feature = "editor")]
+    pulsar_plugins::translations!(p);
     use engine_backend::scene::pick::{PickRegistration, PickShape};
     use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 
