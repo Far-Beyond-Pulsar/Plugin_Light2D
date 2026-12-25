@@ -473,6 +473,10 @@ fn a_light_disc_lights_open_space_without_an_occluder() {
         return;
     };
     // Twenty texels right of the light, in open space.
-    assert_eq!(at(&plain, 40, 64), 0.0, "no disc, no occluder: nothing emits");
+    assert_eq!(
+        at(&plain, 40, 64),
+        0.0,
+        "no disc, no occluder: nothing emits"
+    );
     assert!(at(&disc, 40, 64) > 0.0, "the disc lights open space");
 }
