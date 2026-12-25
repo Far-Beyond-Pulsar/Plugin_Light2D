@@ -1,15 +1,34 @@
 //! The 2D world's lighting as a feature: radiance cascades over the lights
 //! and occluders, multiplied onto the canvas the sprites drew.
 
+use helio_core::graph::ports::{Io, Ports};
 use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
 use helio_frame_api::canvas::LAYER_USERS;
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_radiance_cascades_2d::{
-    LayerRows, RadianceCascades2DPass, RadianceCascadesCompositePass, RadianceCascadesConfig,
-    SceneRows, scene_size_for,
+    CascadePorts, CompositePorts, LayerRows, RadianceCascades2DPass, RadianceCascadesCompositePass,
+    RadianceCascadesConfig, SceneRows, scene_size_for,
 };
 
-use crate::rows::{EMITTERS, ENVIRONMENTS, EXCLUDERS, MAX_LIGHTS, MAX_OCCLUDERS, OCCLUDERS};
+use crate::rows::{MAX_LIGHTS, MAX_OCCLUDERS};
+use crate::{EMITTER_ROWS, ENVIRONMENT_ROWS, EXCLUDER_ROWS, OCCLUDER_ROWS};
+
+const SCENE_ROWS: SceneRows = SceneRows {
+    emitters: EMITTER_ROWS,
+    occluders: OCCLUDER_ROWS,
+    environment: ENVIRONMENT_ROWS,
+};
+
+/// The 2D lighting node's pins: both passes'.
+struct Light2DPorts;
+
+impl Ports for Light2DPorts {
+    fn declare(io: &mut Io) -> Self {
+        CascadePorts::declare(io, Some(SCENE_ROWS));
+        CompositePorts::declare(io, Some(ENVIRONMENT_ROWS));
+        Self
+    }
+}
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
 /// sprites (order 0), only while a light or an environment is in the scene.
@@ -74,32 +93,27 @@ impl Feature for Light2DFeature {
                         [0.0, 0.0],
                         storage("Light2D no emitters"),
                     )
-                    .with_rows(SceneRows {
-                        emitters: EMITTERS,
-                        occluders: OCCLUDERS,
-                        environment: ENVIRONMENTS,
-                    })
+                    .with_rows(SCENE_ROWS)
                     .with_light_layers(LayerRows {
-                        users: [LAYER_USERS[0].name(), LAYER_USERS[1].name()],
-                        excluders: EXCLUDERS,
+                        users: LAYER_USERS,
+                        excluders: EXCLUDER_ROWS,
                     })
                     .follow_frame_view();
                     let composite = RadianceCascadesCompositePass::new(
                         device,
                         queue,
                         frame.surface_format,
-                        cascades.radiance_view(),
                         settings.ambient,
                         settings.exposure,
                     )
-                    .following(&cascades)
-                    .with_rows_membership(EMITTERS)
-                    .with_environment_rows(ENVIRONMENTS);
+                    .with_rows_membership(EMITTER_ROWS)
+                    .with_environment_rows(ENVIRONMENT_ROWS);
                     build.graph.add_pass(Box::new(cascades));
                     build.graph.add_pass(Box::new(composite));
                     Ok(())
                 },
             )
+            .with_ports::<Light2DPorts>()
             .with_marker_after()
             .in_slot(Slot::Canvas, 50),
         );

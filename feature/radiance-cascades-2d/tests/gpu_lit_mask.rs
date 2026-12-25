@@ -5,11 +5,13 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::graph::ports::{Access, Io, Port, PortDecl, Ports, Texture};
+use helio_core::graph::DescriptorContext;
 use helio_core::{
-    BufferHandle, BufferKey, GpuCameraUniforms, PassContext, RenderFrameStorage, RenderGraph,
-    RenderPass, ResourceKey, ResourceRegistry, SceneBufferProjection, SceneInput,
+    BufferContract, BufferHandle, GpuCameraUniforms, PassContext, RenderFrameStorage,
+    RenderGraph, RenderPass, SceneBufferProjection, SceneInput,
 };
-use helio_frame_api::canvas::{LIT_MASK, LIT_MASK_FORMAT};
+use helio_frame_api::canvas::LIT_MASK;
 use helio_pass_radiance_cascades_2d::{
     LayerRows, RadianceCascades2DPass, RadianceCascadesCompositePass, RadianceCascadesConfig,
     SceneRows,
@@ -19,6 +21,19 @@ use wgpu::util::DeviceExt;
 const SIZE: u32 = 64;
 const AMBIENT: f32 = 0.25;
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+const EMITTERS: BufferContract<[u32; 8]> = BufferContract::new("emitters");
+const OCCLUDERS: BufferContract<[u32; 8]> = BufferContract::new("occluders");
+const ENVIRONMENT: BufferContract<[u32; 8]> = BufferContract::new("environment");
+const LAYER_USERS: [BufferContract<u32>; 2] = [
+    BufferContract::new("layer1_users"),
+    BufferContract::new("layer2_users"),
+];
+const EXCLUDERS: [BufferContract<u32>; 3] = [
+    BufferContract::new("layer0_excluders"),
+    BufferContract::new("layer1_excluders"),
+    BufferContract::new("layer2_excluders"),
+];
 
 /// The pass's `Emitter` record.
 #[repr(C)]
@@ -31,9 +46,35 @@ struct Emitter {
     excluded: u32,
 }
 
+struct CanvasPorts {
+    mask: Port<Texture>,
+}
+
+impl Ports for CanvasPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            mask: io.write("lit_mask", LIT_MASK, Access::ColorAttachment),
+        }
+    }
+}
+
 /// Clears the target to white and, when it has one, the lit mask to `mask`.
 struct Canvas {
-    mask: Option<wgpu::Color>,
+    mask: Option<(wgpu::Color, Port<Texture>)>,
+    decls: Vec<PortDecl>,
+}
+
+impl Canvas {
+    fn new(mask: Option<wgpu::Color>) -> Self {
+        let (decls, mask) = match mask {
+            Some(color) => {
+                let (decls, ports) = CanvasPorts::declared(Vec::new());
+                (decls, Some((color, ports.mask)))
+            }
+            None => (Vec::new(), None),
+        };
+        Self { mask, decls }
+    }
 }
 
 impl RenderPass for Canvas {
@@ -41,21 +82,13 @@ impl RenderPass for Canvas {
         "TestCanvas"
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        if self.mask.is_some() {
-            builder.write_color_raw(
-                LIT_MASK,
-                LIT_MASK_FORMAT,
-                helio_core::graph::ResourceSize::Output,
-            );
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         let clear = |view, color| wgpu::RenderPassColorAttachment {
@@ -67,9 +100,9 @@ impl RenderPass for Canvas {
                 store: wgpu::StoreOp::Store,
             },
         };
-        let mut attachments = vec![Some(clear(target, wgpu::Color::WHITE))];
-        if let Some(color) = self.mask {
-            let view = resources.read_texture_view(ResourceKey::new(LIT_MASK), "TestCanvas")?;
+        let mut attachments = vec![Some(clear(ctx.target, wgpu::Color::WHITE))];
+        let mask = self.mask.map(|(color, port)| (color, ctx.ports.view(port)));
+        if let Some((color, view)) = mask {
             attachments.push(Some(clear(view, color)));
         }
         Some(wgpu::RenderPassDescriptor {
@@ -141,16 +174,16 @@ fn render(mask: Option<wgpu::Color>) -> Option<Vec<[u8; 4]>> {
     let queue = Arc::new(queue);
 
     let mut rows = SceneBufferProjection::empty();
-    let mut publish = |key: &'static str, bytes: &[u8], row_bytes: u64| {
+    let mut publish = |key: helio_core::BufferKey, bytes: &[u8], row_bytes: u64| {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(key),
+            label: None,
             contents: bytes,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         });
         rows.insert(
-            BufferKey::of(key),
+            key,
             BufferHandle {
                 buffer,
                 epoch: 1,
@@ -170,10 +203,10 @@ fn render(mask: Option<wgpu::Color>) -> Option<Vec<[u8; 4]>> {
         light(12.0, [1.0, 0.0, 0.0], 0),
         light(52.0, [0.0, 1.0, 0.0], 0b010),
     ];
-    publish("emitters", bytemuck::cast_slice(&lights), 32);
+    publish(EMITTERS.key(), bytemuck::cast_slice(&lights), 32);
     // Something is on layer 1, and a light leaves it dark.
-    publish("layer1_users", bytemuck::bytes_of(&2u32), 4);
-    publish("layer1_excluders", bytemuck::bytes_of(&2u32), 4);
+    publish(LAYER_USERS[0].key(), bytemuck::bytes_of(&2u32), 4);
+    publish(EXCLUDERS[1].key(), bytemuck::bytes_of(&2u32), 4);
 
     let storage = |bytes: u64| {
         Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
@@ -198,25 +231,23 @@ fn render(mask: Option<wgpu::Color>) -> Option<Vec<[u8; 4]>> {
         storage(32),
     )
     .with_rows(SceneRows {
-        emitters: "emitters",
-        occluders: "occluders",
-        environment: "environment",
+        emitters: EMITTERS,
+        occluders: OCCLUDERS,
+        environment: ENVIRONMENT,
     })
     .with_light_layers(LayerRows {
-        users: ["layer1_users", "layer2_users"],
-        excluders: ["layer0_excluders", "layer1_excluders", "layer2_excluders"],
+        users: LAYER_USERS,
+        excluders: EXCLUDERS,
     });
     cascades.set_view([32.0, 32.0], [32.0, 32.0]);
     let composite = RadianceCascadesCompositePass::new(
         &device,
         &queue,
         TARGET,
-        cascades.radiance_view(),
         [AMBIENT; 3],
         1.0,
     )
-    .following(&cascades)
-    .with_rows_membership("emitters");
+    .with_rows_membership(EMITTERS);
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Test Target"),
@@ -235,7 +266,7 @@ fn render(mask: Option<wgpu::Color>) -> Option<Vec<[u8; 4]>> {
     });
     let target = texture.create_view(&Default::default());
     let mut graph = RenderGraph::new(&device, &queue);
-    graph.add_pass(Box::new(Canvas { mask }));
+    graph.add_pass(Box::new(Canvas::new(mask)));
     graph.add_pass(Box::new(cascades));
     graph.add_pass(Box::new(composite));
     graph.lock(SIZE, SIZE);

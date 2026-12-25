@@ -61,14 +61,22 @@
 //! iterations instead of hundreds.
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result};
+use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Texture, Value};
+use helio_core::graph::DescriptorContext;
+use helio_core::{BufferContract, PassContext, PortReads, PrepareContext, RenderPass, Result};
 use helio_frame_api::canvas::{LIGHT_LAYERS as CANVAS_LIGHT_LAYERS, LIT_MASK};
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 const WG_SIZE: u32 = 8;
 
-const LIGHT_LAYERS: usize = CANVAS_LIGHT_LAYERS as usize;
+pub const LIGHT_LAYERS: usize = CANVAS_LIGHT_LAYERS as usize;
+
+/// Each light layer's finished radiance.
+pub type Radiance = [wgpu::TextureView; LIGHT_LAYERS];
+/// The cascades' radiance, what the composite multiplies the canvas by.
+pub const RADIANCE: Contract<Value<Radiance>> =
+    Contract::value("cascade_radiance", "helio.light2d.radiance");
 
 /// Bytes of one `Emitter` or `Occluder` record.
 const OCCLUDER_BYTES: u64 = 32;
@@ -162,11 +170,70 @@ struct SceneUniforms {
 /// records), both 32 bytes a row, an unused row all zero.
 #[derive(Clone, Copy)]
 pub struct SceneRows {
-    pub emitters: &'static str,
-    pub occluders: &'static str,
+    pub emitters: BufferContract<[u32; 8]>,
+    pub occluders: BufferContract<[u32; 8]>,
     /// The level's lighting environments, which also keep the pass running in
     /// a scene with no light (`RadianceCascadesCompositePass`).
-    pub environment: &'static str,
+    pub environment: BufferContract<[u32; 8]>,
+}
+
+/// The view a host sets on cascades a graph owns.
+#[derive(Clone, Default)]
+pub struct CascadeViewControl(Arc<Mutex<Option<([f32; 2], [f32; 2])>>>);
+
+impl CascadeViewControl {
+    /// [`RadianceCascades2DPass::set_view`], from outside the graph.
+    pub fn set_view(&self, center: [f32; 2], half_extent: [f32; 2]) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((center, half_extent));
+    }
+
+    fn take(&self) -> Option<([f32; 2], [f32; 2])> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// The cascades' ports.
+#[derive(Clone, Copy)]
+pub struct CascadePorts {
+    emitters: Option<Port<Buffer>>,
+    occluders: Option<Port<Buffer>>,
+    radiance: Port<Value<Radiance>>,
+}
+
+impl CascadePorts {
+    /// With `rows`, the emitters and occluder shapes are read from them.
+    pub fn declare(io: &mut Io, rows: Option<SceneRows>) -> Self {
+        Self {
+            emitters: rows.map(|rows| io.scene(rows.emitters)),
+            occluders: rows.map(|rows| io.scene(rows.occluders)),
+            radiance: io.publish("cascade_radiance", RADIANCE),
+        }
+    }
+}
+
+/// The composite's ports.
+#[derive(Clone, Copy)]
+pub struct CompositePorts {
+    radiance: Opt<Value<Radiance>>,
+    /// Only a frame with unlit or layered draws has it.
+    mask: Opt<Texture>,
+    environment: Option<Port<Buffer>>,
+}
+
+impl CompositePorts {
+    pub fn declare(io: &mut Io, environment: Option<BufferContract<[u32; 8]>>) -> Self {
+        Self {
+            radiance: io.maybe("cascade_radiance", RADIANCE),
+            mask: io.maybe("lit_mask", LIT_MASK),
+            environment: environment.map(|rows| io.scene(rows)),
+        }
+    }
+}
+
+fn declare<P>(build: impl FnOnce(&mut Io) -> P) -> (Vec<PortDecl>, P) {
+    let mut io = Io::default();
+    let ports = build(&mut io);
+    (io.into_ports(), ports)
 }
 
 /// Scene rows that say which light layers need a solve of their own
@@ -175,8 +242,8 @@ pub struct SceneRows {
 /// (`excluders`). Any other layer has layer 0's lights and shares its solve.
 #[derive(Clone, Copy)]
 pub struct LayerRows {
-    pub users: [&'static str; 2],
-    pub excluders: [&'static str; 3],
+    pub users: [BufferContract<u32>; 2],
+    pub excluders: [BufferContract<u32>; 3],
 }
 
 /// The layers to solve (bit per layer, bit 0 always): see [`LayerRows`].
@@ -333,15 +400,15 @@ fn sampler_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 /// See the module doc comment for the full pipeline and how it pairs with
 /// [`RadianceCascadesCompositePass`].
 pub struct RadianceCascades2DPass {
+    decls: Vec<PortDecl>,
+    io: CascadePorts,
+    control: CascadeViewControl,
     base_ray_count: f32,
     base_pixels_between_probes: f32,
     output_share: Option<f32>,
     layouts: Layouts,
     /// The size-dependent textures and the bind groups over them.
     targets: Targets,
-    /// The finished radiance, shared with the composite that follows a resize.
-    output: SharedRadiance,
-
     occupancy_dims: (u32, u32),
     occupancy_cell_size: f32,
     occupancy_origin: [f32; 2],
@@ -373,7 +440,6 @@ pub struct RadianceCascades2DPass {
     occluder_count: u32,
     /// Read the scene's rows instead of the buffers above (`with_rows`).
     rows: Option<SceneRows>,
-    rows_list: &'static [&'static str],
     bound: BoundRows,
     /// Follow the frame's orthographic camera (`follow_frame_view`).
     follows_view: bool,
@@ -394,10 +460,6 @@ struct Layouts {
     cascade: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
 }
-
-/// The finished radiance view of each light layer and how many times they
-/// were replaced.
-type SharedRadiance = Arc<Mutex<([wgpu::TextureView; LIGHT_LAYERS], u64)>>;
 
 /// The scene-sized textures and bind groups over them: replaced as one on a
 /// resize, which frees the old ones.
@@ -1006,15 +1068,16 @@ impl RadianceCascades2DPass {
             config.base_pixels_between_probes,
             1,
         );
-        let output = Arc::new(Mutex::new((targets.radiance(), 0)));
-
+        let (decls, io) = declare(|io| CascadePorts::declare(io, None));
         let mut pass = Self {
+            decls,
+            io,
+            control: CascadeViewControl::default(),
             base_ray_count: config.base_ray_count,
             base_pixels_between_probes: config.base_pixels_between_probes,
             output_share: config.output_share,
             layouts,
             targets,
-            output,
             occupancy_dims,
             occupancy_cell_size,
             occupancy_origin,
@@ -1038,7 +1101,6 @@ impl RadianceCascades2DPass {
             max_occluders: config.max_occluders,
             occluder_count: 0,
             rows: None,
-            rows_list: &[],
             bound: BoundRows::default(),
             follows_view: false,
             seed_pipeline,
@@ -1104,10 +1166,6 @@ impl RadianceCascades2DPass {
         self.bound = BoundRows::default();
         self.bind_scenes(device);
         self.dirty = true;
-        if let Ok(mut output) = self.output.lock() {
-            output.0 = self.targets.radiance();
-            output.1 += 1;
-        }
     }
 
     /// World-space region the scene texture covers this frame — pass the
@@ -1119,6 +1177,11 @@ impl RadianceCascades2DPass {
         self.dirty = true;
     }
 
+    /// The handle that moves the view once a graph owns this pass.
+    pub fn view_control(&self) -> CascadeViewControl {
+        self.control.clone()
+    }
+
     /// Read emitters and occluder shapes from the scene's rows (a host's
     /// SceneDB mirror) instead of caller-owned buffers: the buffers are looked
     /// up each frame, so a growing table is followed. A row with no radius or
@@ -1126,7 +1189,7 @@ impl RadianceCascades2DPass {
     /// emitter rows are live (`is_member`).
     pub fn with_rows(mut self, rows: SceneRows) -> Self {
         self.rows = Some(rows);
-        self.list_rows();
+        (self.decls, self.io) = declare(|io| CascadePorts::declare(io, Some(rows)));
         self
     }
 
@@ -1134,22 +1197,7 @@ impl RadianceCascades2DPass {
     /// 0's ([`LayerRows`]). Without it every sprite is lit by layer 0's lights.
     pub fn with_light_layers(mut self, rows: LayerRows) -> Self {
         self.layer_rows = Some(rows);
-        self.list_rows();
         self
-    }
-
-    /// The scene rows read, as the slice [`RenderPass::scene_buffers`] gives.
-    fn list_rows(&mut self) {
-        let mut keys = Vec::new();
-        if let Some(rows) = self.rows {
-            keys.extend([rows.emitters, rows.occluders, rows.environment]);
-        }
-        if let Some(rows) = self.layer_rows {
-            keys.extend(rows.users);
-            keys.extend(rows.excluders);
-        }
-        // One small slice per pass built, for the graph's lifetime.
-        self.rows_list = Box::leak(keys.into_boxed_slice());
     }
 
     /// Cover the region the frame's orthographic camera shows, every frame.
@@ -1181,18 +1229,8 @@ impl RenderPass for RadianceCascades2DPass {
         "RadianceCascades2D"
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-        _storage: &'a mut helio_core::RenderFrameStorage,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None // compute-only pass
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        self.rows_list
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     /// With scene rows, a member while some emitter or environment row is
@@ -1200,16 +1238,16 @@ impl RenderPass for RadianceCascades2DPass {
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
         if let Some(rows) = self.layer_rows {
             // All read every frame, so the liveness answers stay current.
-            let used = rows.users.map(|key| scene.holds_rows(key));
-            let excluders = rows.excluders.map(|key| scene.holds_rows(key));
+            let used = rows.users.map(|rows| scene.holds_rows(rows.name()));
+            let excluders = rows.excluders.map(|rows| scene.holds_rows(rows.name()));
             self.wanted_layers = solved_layers(used, excluders);
         }
         match self.rows {
             Some(rows) => {
                 // Both are read every frame, so both liveness answers stay
                 // current.
-                let lit = scene.holds_rows(rows.emitters);
-                let moody = scene.holds_rows(rows.environment);
+                let lit = scene.holds_rows(rows.emitters.name());
+                let moody = scene.holds_rows(rows.environment.name());
                 lit || moody
             }
             None => true,
@@ -1228,6 +1266,9 @@ impl RenderPass for RadianceCascades2DPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
+        if let Some((center, half)) = self.control.take() {
+            self.set_view(center, half);
+        }
         if self.wanted_layers != self.targets.layers {
             let (w, h) = (self.targets.scene_w, self.targets.scene_h);
             self.rebuild(ctx.device, w, h, self.wanted_layers);
@@ -1240,13 +1281,10 @@ impl RenderPass for RadianceCascades2DPass {
                 self.dirty = true;
             }
         }
-        if let Some(rows) = self.rows {
-            let emitters = ctx
-                .scene_buffers
-                .get(pulsar_scenedb::gpu::BufferKey::of(rows.emitters));
-            let occluders = ctx
-                .scene_buffers
-                .get(pulsar_scenedb::gpu::BufferKey::of(rows.occluders));
+        if let (Some(emitter_port), Some(occluder_port)) = (self.io.emitters, self.io.occluders) {
+            let emitters = ctx.rows(emitter_port);
+            let occluders = ctx.rows(occluder_port);
+            let (emitters, occluders) = (emitters.as_ref(), occluders.as_ref());
             let epochs = (emitters.map(|h| h.epoch), occluders.map(|h| h.epoch));
             if epochs != (self.bound.emitters, self.bound.occluders) {
                 self.bound = BoundRows {
@@ -1355,6 +1393,10 @@ impl RenderPass for RadianceCascades2DPass {
 
         Ok(())
     }
+
+    fn publish(&self, ports: &mut helio_core::graph::PassIo<'_>) {
+        ports.publish(self.io.radiance, self.targets.radiance());
+    }
 }
 
 /// Bytes of one `Environment` record (`rc_composite.wgsl`).
@@ -1363,9 +1405,12 @@ const ENVIRONMENT_BYTES: u64 = 32;
 /// Render pass: composites [`RadianceCascades2DPass`]'s finished radiance
 /// texture over whatever's already in the target via a multiply blend.
 pub struct RadianceCascadesCompositePass {
+    decls: Vec<PortDecl>,
+    io: CompositePorts,
     pipeline: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
+    /// Built over `radiance`, which the cascades publish.
+    bind_group: Option<wgpu::BindGroup>,
     /// The same composite through the canvas lit mask, while a frame has one.
     masked_pipeline: wgpu::RenderPipeline,
     masked_layout: wgpu::BindGroupLayout,
@@ -1373,22 +1418,20 @@ pub struct RadianceCascadesCompositePass {
     masked_bind_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     uniforms: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    /// Each light layer's radiance.
-    radiance: [wgpu::TextureView; LIGHT_LAYERS],
-    /// The cascades' radiance after a resize, and the last one bound.
-    source: Option<(SharedRadiance, u64)>,
+    /// Each light layer's radiance, as last published.
+    radiance: Option<Radiance>,
     /// One zero record: no environment, the constants apply.
     no_environment: wgpu::Buffer,
     /// The environment rows bound, by handle epoch.
     bound_environment: Option<u64>,
     environment: Option<wgpu::Buffer>,
-    environment_rows: Option<&'static str>,
+    environment_rows: Option<BufferContract<[u32; 8]>>,
     /// Draw only while these scene rows (or the environment's) are live.
-    member_rows: Option<&'static str>,
+    member_rows: Option<BufferContract<[u32; 8]>>,
 }
 
 impl RadianceCascadesCompositePass {
-    /// `radiance_view` is [`RadianceCascades2DPass::radiance_view`].
+    /// Multiplies the canvas by the [`RADIANCE`] the cascades publish.
     /// `ambient` is the light floor applied everywhere (so unlit areas
     /// aren't pure black); `exposure` scales the computed radiance before
     /// it's added on top.
@@ -1396,7 +1439,6 @@ impl RadianceCascadesCompositePass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
-        radiance_view: &wgpu::TextureView,
         ambient: [f32; 3],
         exposure: f32,
     ) -> Self {
@@ -1459,16 +1501,6 @@ impl RadianceCascadesCompositePass {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let radiance: [wgpu::TextureView; LIGHT_LAYERS] =
-            std::array::from_fn(|_| radiance_view.clone());
-        let bind_group = composite_bind_group(
-            device,
-            &bgl,
-            &uniform_buf,
-            &radiance[0],
-            &sampler,
-            &no_environment,
-        );
         let make_pipeline = |label: &str, layout: &wgpu::BindGroupLayout, entry: &str| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("RC Composite PL"),
@@ -1525,17 +1557,19 @@ impl RadianceCascadesCompositePass {
         let masked_pipeline =
             make_pipeline("RC Composite Masked Pipeline", &masked_layout, "fs_masked");
 
+        let (decls, io) = declare(|io| CompositePorts::declare(io, None));
         Self {
+            decls,
+            io,
             pipeline,
             bind_layout: bgl,
-            bind_group,
+            bind_group: None,
             masked_pipeline,
             masked_layout,
             masked_bind_group: None,
             uniforms: uniform_buf,
             sampler,
-            radiance,
-            source: None,
+            radiance: None,
             no_environment,
             bound_environment: None,
             environment: None,
@@ -1546,14 +1580,8 @@ impl RadianceCascadesCompositePass {
 
     /// Draw only while the scene rows named `emitters` are live, so a scene
     /// with no light is not darkened by the ambient.
-    pub fn with_rows_membership(mut self, emitters: &'static str) -> Self {
+    pub fn with_rows_membership(mut self, emitters: BufferContract<[u32; 8]>) -> Self {
         self.member_rows = Some(emitters);
-        self
-    }
-
-    /// Rebind the radiance `cascades` replaces when the graph is resized.
-    pub fn following(mut self, cascades: &RadianceCascades2DPass) -> Self {
-        self.source = Some((cascades.output.clone(), 0));
         self
     }
 
@@ -1561,20 +1589,23 @@ impl RadianceCascadesCompositePass {
     /// (`rc_composite.wgsl`'s `Environment`): the highest priority in use
     /// wins, else the values given to [`Self::new`]. A live environment also
     /// keeps the pass drawing in a scene with no light.
-    pub fn with_environment_rows(mut self, rows: &'static str) -> Self {
+    pub fn with_environment_rows(mut self, rows: BufferContract<[u32; 8]>) -> Self {
         self.environment_rows = Some(rows);
+        (self.decls, self.io) = declare(|io| CompositePorts::declare(io, Some(rows)));
         self
     }
 
     fn rebind(&mut self, device: &wgpu::Device) {
-        self.bind_group = composite_bind_group(
-            device,
-            &self.bind_layout,
-            &self.uniforms,
-            &self.radiance[0],
-            &self.sampler,
-            self.environment.as_ref().unwrap_or(&self.no_environment),
-        );
+        self.bind_group = self.radiance.as_ref().map(|radiance| {
+            composite_bind_group(
+                device,
+                &self.bind_layout,
+                &self.uniforms,
+                &radiance[0],
+                &self.sampler,
+                self.environment.as_ref().unwrap_or(&self.no_environment),
+            )
+        });
         self.masked_bind_group = None;
     }
 
@@ -1587,7 +1618,10 @@ impl RadianceCascadesCompositePass {
         {
             return;
         }
-        let textures = [(4, &self.radiance[1]), (5, &self.radiance[2]), (6, mask)];
+        let Some(radiance) = &self.radiance else {
+            return;
+        };
+        let textures = [(4, &radiance[1]), (5, &radiance[2]), (6, mask)];
         let mut entries = vec![
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -1595,7 +1629,7 @@ impl RadianceCascadesCompositePass {
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&self.radiance[0]),
+                resource: wgpu::BindingResource::TextureView(&radiance[0]),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -1660,41 +1694,41 @@ impl RenderPass for RadianceCascadesCompositePass {
         "RadianceCascadesComposite"
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        // Only a frame with unlit or layered draws has it.
-        builder.read_optional(LIT_MASK);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
         let Some(rows) = self.member_rows else {
             return true;
         };
-        let lit = scene.holds_rows(rows);
+        let lit = scene.holds_rows(rows.name());
         let moody = self
             .environment_rows
-            .is_some_and(|rows| scene.holds_rows(rows));
+            .is_some_and(|rows| scene.holds_rows(rows.name()));
         let member = lit || moody;
         // Logged on a change only: why a 2D world is lit or not.
         static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
         if LAST.swap(member as u8, std::sync::atomic::Ordering::Relaxed) != member as u8 {
             let present = scene
                 .scene_buffers()
-                .is_some_and(|buffers| buffers.get(helio_core::BufferKey::of(rows)).is_some());
-            log::info!("2D lighting: emitter rows `{rows}` buffer present: {present}, live: {lit}, environment: {moody}");
+                .is_some_and(|buffers| buffers.get(rows.key()).is_some());
+            log::info!(
+                "2D lighting: emitter rows `{}` buffer present: {present}, live: {lit}, environment: {moody}",
+                rows.name()
+            );
         }
         member
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         let attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: ctx.target,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -1713,39 +1747,34 @@ impl RenderPass for RadianceCascadesCompositePass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
-        let mut replaced = false;
-        if let Some((source, seen)) = &mut self.source {
-            if let Ok(source) = source.lock() {
-                if source.1 != *seen {
-                    *seen = source.1;
-                    self.radiance = source.0.clone();
-                    replaced = true;
-                }
-            }
-        }
-        if let Some(rows) = self.environment_rows {
-            let handle = ctx
-                .scene_buffers
-                .get(pulsar_scenedb::gpu::BufferKey::of(rows));
-            let epoch = handle.map(|h| h.epoch);
+        if let Some(port) = self.io.environment {
+            let handle = ctx.rows(port);
+            let epoch = handle.as_ref().map(|h| h.epoch);
             if epoch != self.bound_environment {
                 self.bound_environment = epoch;
-                self.environment = handle.map(|h| h.buffer.clone());
-                replaced = true;
+                self.environment = handle.map(|h| h.buffer);
+                self.rebind(ctx.device);
             }
-        }
-        if replaced {
-            self.rebind(ctx.device);
         }
         Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let mask = ctx.registry.texture_binding(LIT_MASK);
-        if let Some(mask) = mask {
+        let radiance = ctx.try_value(self.io.radiance);
+        if let Some(radiance) = radiance.as_deref() {
+            if self.radiance.as_ref() != Some(radiance) {
+                self.radiance = Some(radiance.clone());
+                self.rebind(ctx.device);
+            }
+        }
+        if radiance.is_none() {
+            return Ok(());
+        }
+        let mask = ctx.try_view(self.io.mask);
+        if let Some(mask) = &mask {
             self.bind_masked(ctx.device, mask);
         }
-        let masked = mask.and(self.masked_bind_group.as_ref());
+        let masked = mask.as_ref().and(self.masked_bind_group.as_ref());
         let Some(mut rp) = ctx.render_cmds() else {
             return Ok(());
         };
@@ -1755,8 +1784,11 @@ impl RenderPass for RadianceCascadesCompositePass {
                 rp.set_bind_group(0, group, &[]);
             }
             None => {
+                let Some(group) = &self.bind_group else {
+                    return Ok(());
+                };
                 rp.set_pipeline(&self.pipeline);
-                rp.set_bind_group(0, &self.bind_group, &[]);
+                rp.set_bind_group(0, group, &[]);
             }
         }
         rp.draw(0..3, 0..1);

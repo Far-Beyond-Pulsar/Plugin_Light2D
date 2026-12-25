@@ -9,7 +9,6 @@ helio-core = { workspace = true }
 helio-frame-api = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
-pulsar_scenedb = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
