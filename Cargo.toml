@@ -23,9 +23,10 @@ gpu = [
 ]
 dll = ["gpu", "dep:plugin_editor_api", "plugin_editor_api/editor", "plugin_editor_api/shared-dylibs"]
 # No editor registrations yet; the feature exists so the installed set can name it.
-editor = ["gpu"]
+editor = ["gpu", "dep:rust-i18n"]
 
 [dependencies]
+rust-i18n = { workspace = true, optional = true }
 plugin_editor_api = { workspace = true, optional = true }
 pulsar_plugins = { workspace = true }
 helio_component = { workspace = true }
