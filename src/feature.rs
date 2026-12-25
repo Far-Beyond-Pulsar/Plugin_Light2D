@@ -1,7 +1,6 @@
 //! The 2D world's lighting as a feature: radiance cascades over the lights
 //! and occluders, multiplied onto the canvas the sprites drew.
 
-use helio_core::graph::ports::{Io, Ports};
 use helio_feature_api::{Feature, FeatureRegistrar, pass_node};
 use helio_frame_api::canvas::LAYER_USERS;
 use helio_frame_api::{FrameNode, Slot};
@@ -18,17 +17,6 @@ const SCENE_ROWS: SceneRows = SceneRows {
     occluders: OCCLUDER_ROWS,
     environment: ENVIRONMENT_ROWS,
 };
-
-/// The 2D lighting node's pins: both passes'.
-struct Light2DPorts;
-
-impl Ports for Light2DPorts {
-    fn declare(io: &mut Io) -> Self {
-        CascadePorts::declare(io, Some(SCENE_ROWS));
-        CompositePorts::declare(io, Some(ENVIRONMENT_ROWS));
-        Self
-    }
-}
 
 /// 2D lighting: the cascades and their composite, in the Canvas slot after the
 /// sprites (order 0), only while a light or an environment is in the scene.
@@ -113,7 +101,14 @@ impl Feature for Light2DFeature {
                     Ok(())
                 },
             )
-            .with_ports::<Light2DPorts>()
+            // One declaration per pass: the composite's input is named after the
+            // cascades' output, and a label is unique within a pass.
+            .with_declare(|io| {
+                CascadePorts::declare(io, Some(SCENE_ROWS));
+            })
+            .with_declare(|io| {
+                CompositePorts::declare(io, Some(ENVIRONMENT_ROWS));
+            })
             .with_marker_after()
             .in_slot(Slot::Canvas, 50),
         );
