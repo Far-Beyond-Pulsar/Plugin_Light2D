@@ -8,8 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ports::{Access, Io, Port, PortDecl, Ports, Texture};
 use helio_core::graph::DescriptorContext;
 use helio_core::{
-    BufferContract, BufferHandle, GpuCameraUniforms, PassContext, RenderFrameStorage,
-    RenderGraph, RenderPass, SceneBufferProjection, SceneInput,
+    BufferContract, BufferHandle, GpuCameraUniforms, PassContext, RenderFrameStorage, RenderGraph,
+    RenderPass, SceneBufferProjection, SceneInput,
 };
 use helio_frame_api::canvas::LIT_MASK;
 use helio_pass_radiance_cascades_2d::{
@@ -240,14 +240,8 @@ fn render(mask: Option<wgpu::Color>) -> Option<Vec<[u8; 4]>> {
         excluders: EXCLUDERS,
     });
     cascades.set_view([32.0, 32.0], [32.0, 32.0]);
-    let composite = RadianceCascadesCompositePass::new(
-        &device,
-        &queue,
-        TARGET,
-        [AMBIENT; 3],
-        1.0,
-    )
-    .with_rows_membership(EMITTERS);
+    let composite = RadianceCascadesCompositePass::new(&device, &queue, TARGET, [AMBIENT; 3], 1.0)
+        .with_rows_membership(EMITTERS);
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Test Target"),

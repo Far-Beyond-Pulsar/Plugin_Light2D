@@ -35,8 +35,7 @@ const _: () = assert!(
 const _: () = {
     crate::rendering::EMITTER_ROWS.assert_producer::<Light2DSourceRow>(EMITTERS);
     crate::rendering::OCCLUDER_ROWS.assert_producer::<Occluder2DSourceRow>(OCCLUDERS);
-    crate::rendering::ENVIRONMENT_ROWS
-        .assert_producer::<Light2DEnvironmentSourceRow>(ENVIRONMENTS);
+    crate::rendering::ENVIRONMENT_ROWS.assert_producer::<Light2DEnvironmentSourceRow>(ENVIRONMENTS);
 };
 /// The radius word of an emitter and the half width of a shape: zero turns the
 /// row off.
