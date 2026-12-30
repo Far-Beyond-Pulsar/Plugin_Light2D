@@ -1,7 +1,8 @@
 //! The 2D lighting's project settings, described once (as `helio_settings`
 //! describes the renderer's).
 
-use helio_settings::{Group, Resolved, choice, number, pick};
+use helio_settings::{choice, number, pick, Group, Resolved};
+use helio_settings::{following, quality_preset};
 
 /// The lighting's look (the light a corner no light reaches keeps, and how
 /// strongly the lights add to it) and the size of its texture.
@@ -34,7 +35,7 @@ pub static LIGHT2D: Group = Group {
             0.58,
             "Blue of the light an unlit corner keeps (linear)",
         ),
-        pick(
+        following(quality_preset!(Text: "eighth", "quarter", "half", "full"), pick(
             "resolution",
             "Light Texture Resolution",
             "Quality",
@@ -47,7 +48,7 @@ pub static LIGHT2D: Group = Group {
             "quarter",
             "Size of the lighting's texture as a share of the view. Higher gives sharper shadow \
              edges and costs more GPU time and video memory",
-        ),
+        )),
         number(
             "exposure",
             "Light Strength",
