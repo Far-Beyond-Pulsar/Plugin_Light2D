@@ -19,9 +19,11 @@ mod feature;
 mod rendering;
 #[cfg(feature = "gpu")]
 pub mod rows;
+mod script;
 mod settings;
 
 pub use components::*;
+pub use script::{FADE_ENVIRONMENTS, FADE_LIGHTS};
 #[cfg(feature = "gpu")]
 pub use feature::Light2DFeature;
 #[cfg(feature = "gpu")]
@@ -39,7 +41,10 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 
     p.components()
-        .class::<Light2DComponent>(ClassSpec::default());
+        .class::<Light2DComponent>(ClassSpec {
+            systems: &[FADE_LIGHTS],
+            ..ClassSpec::default()
+        });
     // A light an author adds starts with a small glowing disc, so it shows.
     p.add(helio_component::asset_component::NewComponentRegistration {
         origin: p.origin(),
@@ -49,7 +54,10 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.components()
         .class::<Occluder2DComponent>(ClassSpec::default());
     p.components()
-        .class::<Light2DEnvironmentComponent>(ClassSpec::default());
+        .class::<Light2DEnvironmentComponent>(ClassSpec {
+            systems: &[FADE_ENVIRONMENTS],
+            ..ClassSpec::default()
+        });
     // Picking and framing: a light by a small box, an occluder by its shape.
     p.add(PickRegistration {
         origin: p.origin(),
