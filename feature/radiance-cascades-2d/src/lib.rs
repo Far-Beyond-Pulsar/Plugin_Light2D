@@ -617,7 +617,7 @@ impl Targets {
         // After `jfa_passes` alternating writes starting from "seed wrote A,
         // pass 0 writes B", the final write lands in B if `jfa_passes` is
         // odd, A if even.
-        let jfa_final_view = if jfa_passes % 2 == 0 {
+        let jfa_final_view = if jfa_passes.is_multiple_of(2) {
             &jfa_a_view
         } else {
             &jfa_b_view
@@ -670,7 +670,7 @@ impl Targets {
         // The final iteration is k = cascade_count-1 (i = 0); its parity says
         // which of the two textures holds the finished cascade-0 result, which
         // is the one the solve owns.
-        let ends_in_a = (cascade_count - 1) % 2 == 0;
+        let ends_in_a = (cascade_count - 1).is_multiple_of(2);
 
         let solves = solved
             .into_iter()
@@ -686,7 +686,7 @@ impl Targets {
                 let cascade_bind_groups = (0..cascade_count)
                     .map(|i| {
                         let k = cascade_count - 1 - i;
-                        let out_is_a = k % 2 == 0;
+                        let out_is_a = k.is_multiple_of(2);
                         let out_view = if out_is_a { a_view } else { b_view };
                         let last_view = if i == cascade_count - 1 {
                             &dummy_last_view
@@ -888,7 +888,7 @@ impl RadianceCascades2DPass {
             immediate_size: 0,
         });
         let surface_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("RC Surface Pipeline"),
                 layout: Some(&surface_pl),
@@ -911,7 +911,7 @@ impl RadianceCascades2DPass {
             immediate_size: 0,
         });
         let scene_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("RC Scene Pipeline"),
                 layout: Some(&scene_pl),
@@ -949,7 +949,7 @@ impl RadianceCascades2DPass {
             immediate_size: 0,
         });
         let seed_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("RC JFA Seed Pipeline"),
                 layout: Some(&seed_pl),
@@ -974,7 +974,7 @@ impl RadianceCascades2DPass {
             immediate_size: 0,
         });
         let step_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("RC JFA Step Pipeline"),
                 layout: Some(&step_pl),
@@ -1005,7 +1005,7 @@ impl RadianceCascades2DPass {
             immediate_size: 0,
         });
         let dist_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("RC Distance Pipeline"),
                 layout: Some(&dist_pl),
@@ -1039,7 +1039,7 @@ impl RadianceCascades2DPass {
             immediate_size: 0,
         });
         let cascade_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("RC Cascade Pipeline"),
                 layout: Some(&cascade_pl),
@@ -1508,7 +1508,7 @@ impl RadianceCascadesCompositePass {
                 immediate_size: 0,
             });
             helio_core::shader::create_render_pipeline(
-                &device,
+                device,
                 wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&pl),
