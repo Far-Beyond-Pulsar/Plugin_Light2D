@@ -23,13 +23,13 @@ mod script;
 mod settings;
 
 pub use components::*;
-pub use script::{FADE_ENVIRONMENTS, FADE_LIGHTS};
 #[cfg(feature = "gpu")]
 pub use feature::Light2DFeature;
 #[cfg(feature = "gpu")]
 pub use rendering::{
     EMITTER_ROWS, ENVIRONMENT_ROWS, EXCLUDER_ROWS, OCCLUDER_ROWS, render_features,
 };
+pub use script::{FADE_ENVIRONMENTS, FADE_LIGHTS};
 pub use settings::{LIGHT2D, Light2DSettings};
 
 /// Everything the plugin registers.
@@ -40,11 +40,10 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     use engine_backend::scene::pick::{PickRegistration, PickShape};
     use engine_backend::scene::{ClassSpec, ComponentsBuilder};
 
-    p.components()
-        .class::<Light2DComponent>(ClassSpec {
-            systems: &[FADE_LIGHTS],
-            ..ClassSpec::default()
-        });
+    p.components().class::<Light2DComponent>(ClassSpec {
+        systems: &[FADE_LIGHTS],
+        ..ClassSpec::default()
+    });
     // A light an author adds starts with a small glowing disc, so it shows.
     p.add(helio_component::asset_component::NewComponentRegistration {
         origin: p.origin(),
