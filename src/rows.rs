@@ -143,7 +143,7 @@ mod tests {
     /// frame origin, so the lights and occluders are too.
     #[test]
     fn lights_and_occluders_are_placed_relative_to_the_frame_origin() {
-        assert!(LIGHT_PLACEMENT.follows_origin);
-        assert!(OCCLUDER_PLACEMENT.follows_origin);
+        const { assert!(LIGHT_PLACEMENT.follows_origin) };
+        const { assert!(OCCLUDER_PLACEMENT.follows_origin) };
     }
 }
