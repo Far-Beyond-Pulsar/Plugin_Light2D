@@ -8,6 +8,10 @@ license = "MPL-2.0"
 publish = false
 description = "Lighting 2D (`pulsar.light2d`): the plugin's root crate; Light2D and Occluder2D components, their scene rows and the radiance cascades node of the Canvas slot"
 
+[package.metadata.cargo-shear]
+# Named only by what the macros expand to.
+ignored = ["tracing"]
+
 [features]
 default = ["gpu"]
 # What draws the 2D lights: their rows, the cascades and their settings. A

@@ -421,7 +421,7 @@ mod tests {
         let mut light = Light2DComponent::default();
         seed_new_light2d(&mut light);
         assert_eq!(light.source_radius, NEW_LIGHT_SOURCE_RADIUS);
-        assert!(NEW_LIGHT_SOURCE_RADIUS > 0.0);
+        const { assert!(NEW_LIGHT_SOURCE_RADIUS > 0.0) };
         let loaded: Light2DComponent = serde_json::from_str(r#"{"radius": 3.0}"#).unwrap();
         assert_eq!(loaded.source_radius, 0.0);
         assert!(loaded.lights_layer_0 && loaded.lights_layer_1 && loaded.lights_layer_2);
